@@ -245,8 +245,12 @@ this project's transcripts and the policy.claude_share names; other projects'
 transcripts, history, sessions and settings are not there. /home (other users,
 the account's real home when it is not $HOME) is hidden. Git configs are shown
 as sanitized copies (URL tokens, credential helpers and auth headers removed).
-bwrap, the agent and the network relay end with Neovim (--die-with-parent; the
-relay also exits on SIGTERM, on parent loss and when the proxy socket is gone).
+bwrap, the agent and the network relay end with Neovim and with the process
+that runs the command, also when either dies while the sandbox is starting:
+--die-with-parent alone misses that, so a lifeline process outside the sandbox
+kills everything below it (lifeline.lua; a command whose starter has already
+exited starts nothing). The relay also exits on SIGTERM, on parent loss and
+when the proxy socket is gone.
 Environment variables that look like secrets are removed: bwrap itself starts
 with `env -i` and only the allowed variables (the bwrap found by the readiness
 check is named by its absolute path), so /proc/1/environ has none of
