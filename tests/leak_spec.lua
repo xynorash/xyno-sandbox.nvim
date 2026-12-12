@@ -72,22 +72,25 @@ describe("the in-sandbox relay", function()
     H.eq({}, H.wait_gone(r.dir .. "/net/proxy.sock", 4000), "the relay outlived its parent")
   end)
 
-  it("heartbeat: a proxy that is dead (socket file left behind, connections refused) ends the relay AND its parent", function()
-    local r = host_relay()
-    local sock = r.dir .. "/net/proxy.sock"
-    H.eq(1, #procs(sock))
-    -- a socket file nobody listens on, swapped in atomically (a missing file is an ordinary release)
-    local dead = uv.new_pipe(false)
-    H.ok(dead:bind(sock .. ".new"))
-    H.ok(uv.fs_rename(sock .. ".new", sock))
-    H.eq({}, H.wait_gone(sock, 8000), "the relay outlived its dead proxy")
-    local gone = vim.wait(3000, function()
-      return not uv.kill(r.sh.pid, 0)
-    end, 50)
-    dead:close()
-    r.sh:kill(9)
-    H.ok(gone, "the relay left its parent (the agent) alive")
-  end)
+  it(
+    "heartbeat: a proxy that is dead (socket file left behind, connections refused) ends the relay AND its parent",
+    function()
+      local r = host_relay()
+      local sock = r.dir .. "/net/proxy.sock"
+      H.eq(1, #procs(sock))
+      -- a socket file nobody listens on, swapped in atomically (a missing file is an ordinary release)
+      local dead = uv.new_pipe(false)
+      H.ok(dead:bind(sock .. ".new"))
+      H.ok(uv.fs_rename(sock .. ".new", sock))
+      H.eq({}, H.wait_gone(sock, 8000), "the relay outlived its dead proxy")
+      local gone = vim.wait(3000, function()
+        return not uv.kill(r.sh.pid, 0)
+      end, 50)
+      dead:close()
+      r.sh:kill(9)
+      H.ok(gone, "the relay left its parent (the agent) alive")
+    end
+  )
 
   it("exits when the proxy's socket is gone", function()
     local r = host_relay()
@@ -99,13 +102,89 @@ describe("the in-sandbox relay", function()
 end)
 
 describe("a sandbox whose launcher dies", function()
-  it("takes bwrap, the agent and the relay with it (--die-with-parent, and the relay's heartbeat)", function()
+  -- The parent is a plain shell. Its command line carries the whole wrapped command, so this wait is
+  -- over as soon as `sh` runs and the kill lands while the sandbox is still starting: the case
+  -- bwrap's --die-with-parent misses (see lifeline_spec.lua). The next spec kills the same parent
+  -- once the sandbox is fully up.
+  it("takes bwrap, the agent and the relay with it when a plain shell that launched it dies", function()
+    H.need_sandbox()
+    local project, tmp = H.tmpdir(), H.tmpdir()
+    local cmd, err, h = sb.wrap({ "sleep", "300" }, project, tmp)
+    H.ok(cmd, err)
+    -- a parent we can kill without touching bwrap itself
+    local parent = vim.system({ "sh", "-c", '"$@" & wait', "xyno-leak-parent", unpack(cmd) }, { cwd = project })
+    H.ok(
+      vim.wait(10000, function()
+        return #H.procs("proxy.sock") > 0
+          and #H.procs(project) > 0
+          and #H.procs("sleep 300") > 0
+          and vim.iter(H.procs("relay.lua")):any(function(p)
+            return p[2]:find(h.net_dir, 1, true)
+          end)
+      end, 100),
+      "the sandbox did not come up"
+    )
+    parent:kill(9)
+    local left = H.wait_gone(project, 5000)
+    local agent = procs("sleep 300")
+    local relay_left = vim.tbl_filter(function(p)
+      return p[2]:find(h.net_dir, 1, true)
+    end, H.procs(h.net_dir))
+    for _, p in ipairs(relay_left) do
+      uv.kill(p[1], 9)
+    end
+    h.release()
+    H.eq({}, left, "bwrap survived its parent")
+    H.eq({}, relay_left, "the relay survived the sandbox")
+    for _, p in ipairs(agent) do
+      uv.kill(p[1], 9)
+    end
+    H.eq(
+      {},
+      vim.tbl_filter(function(p)
+        return p[2] == "sleep 300 " or p[2] == "sleep 300"
+      end, procs("sleep 300")),
+      "the agent survived the sandbox"
+    )
+  end)
+
+  it("takes them with it when that shell dies after the sandbox is fully up", function()
+    H.need_sandbox()
+    local project, tmp = H.tmpdir(), H.tmpdir()
+    local n = tostring(300000 + uv.os_getpid())
+    local cmd, err, h = sb.wrap({ "sleep", n }, project, tmp)
+    H.ok(cmd, err)
+    local parent = vim.system({ "sh", "-c", '"$@" & wait', "xyno-leak-parent", unpack(cmd) }, { cwd = project })
+    local function relay()
+      return vim.tbl_filter(function(p)
+        return p[2]:find(h.net_dir, 1, true) and not p[2]:find("bwrap", 1, true) and not p[2]:match("^sh ")
+      end, H.procs("relay.lua"))
+    end
+    H.ok(
+      vim.wait(20000, function()
+        -- the agent itself and the relay itself, not the processes that only name them
+        return vim.iter(H.procs("sleep " .. n)):any(function(p)
+          return p[2] == "sleep " .. n .. " "
+        end) and #relay() > 0
+      end, 20),
+      "the sandbox did not come up"
+    )
+    parent:kill(9)
+    vim.wait(5000, function()
+      return #H.procs(project) == 0 and #H.procs("sleep " .. n) == 0
+    end, 20)
+    local left = vim.list_extend(vim.list_extend(H.procs(project), H.procs("sleep " .. n)), relay())
+    for _, p in ipairs(left) do
+      uv.kill(p[1], 9)
+    end
+    h.release()
+    H.eq({}, left, "the sandbox survived its parent")
+  end)
+
+  it("takes bwrap, the agent and the relay with it when the launching Neovim is killed", function()
     H.need_sandbox()
     -- The launcher is a real nvim that owns the proxy and the job, as in use; killing it with -9 is the
-    -- crash. (A plain `sh` standing in for the launcher was not enough: on the hosted ubuntu runner,
-    -- kernel 7.0-azure + bubblewrap 0.11.1, killing such a parent left both bwrap processes asleep
-    -- although the same flags die with their parent from a bare shell; --die-with-parent alone is not
-    -- relied on, the relay notices the dead proxy and ends the agent.)
+    -- crash.
     local project, tmp = H.tmpdir(), H.tmpdir()
     local dir = H.tmpdir()
     local ready = dir .. "/ready"
@@ -120,7 +199,10 @@ describe("a sandbox whose launcher dies", function()
       ("vim.fn.writefile({ h.net_dir }, %q)"):format(ready),
       "vim.wait(600000, function() return false end)",
     }, script)
-    local launcher = vim.system({ vim.v.progpath, "-u", "NONE", "-i", "NONE", "--headless", "-l", script }, { text = true })
+    local launcher = vim.system(
+      { vim.v.progpath, "-u", "NONE", "-i", "NONE", "--headless", "-l", script },
+      { text = true }
+    )
     local net_dir
     H.ok(
       vim.wait(10000, function()
