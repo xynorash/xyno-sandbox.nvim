@@ -88,19 +88,22 @@ if not lok then
   os.exit(1)
 end
 -- lifetime
+-- Neovim 0.13: os.exit() inside a libuv callback of an `nvim -l` script no longer ends the process, so the
+-- callbacks stop the loop and the script exits after uv.run() (the same on 0.12).
+local function quit()
+  uv.stop()
+end
 local signals = {}
 for _, name in ipairs({ "sigterm", "sigint", "sighup" }) do
   local sig = uv.new_signal()
-  sig:start(name, function()
-    os.exit(0)
-  end)
+  sig:start(name, quit)
   signals[#signals + 1] = sig
 end
 local parent = uv.os_getppid()
 local watch = uv.new_timer()
 watch:start(500, 500, function()
   if uv.os_getppid() ~= parent or not uv.fs_stat(sock) then
-    os.exit(0)
+    quit()
   end
 end)
 
@@ -121,7 +124,7 @@ beat:start(1000, 1000, function()
       refused = refused + 1
       if refused >= 2 then
         pcall(uv.kill, parent, 9)
-        os.exit(0)
+        quit()
       end
     else
       refused = 0
@@ -137,3 +140,4 @@ end
 f:write("ok\n")
 f:close()
 uv.run()
+os.exit(0)
