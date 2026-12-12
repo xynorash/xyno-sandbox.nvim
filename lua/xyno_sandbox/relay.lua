@@ -22,6 +22,12 @@ if not sock or not port or not ready then
   os.exit(2)
 end
 
+-- Leaving from inside a libuv callback: os.exit() there does not end the process on Neovim 0.13 (the
+-- script keeps running its loop), so the callback stops the loop and the script exits after uv.run().
+local function quit()
+  uv.stop()
+end
+
 local function safe_close(h)
   if h and not h:is_closing() then
     h:close()
@@ -91,26 +97,23 @@ end
 local signals = {}
 for _, name in ipairs({ "sigterm", "sigint", "sighup" }) do
   local sig = uv.new_signal()
-  sig:start(name, function()
-    os.exit(0)
-  end)
+  sig:start(name, quit)
   signals[#signals + 1] = sig
 end
 local parent = uv.os_getppid()
 local watch = uv.new_timer()
 watch:start(500, 500, function()
   if uv.os_getppid() ~= parent or not uv.fs_stat(sock) then
-    os.exit(0)
+    quit()
   end
 end)
 
 -- Heartbeat. The host-side proxy lives in the nvim that launched the sandbox. When that nvim dies
 -- (kill -9, a crash) its listener is gone but the socket file stays: connecting to it is refused.
--- bwrap's --die-with-parent is meant to take the sandbox along, but it did not always do so on
--- the hosted ubuntu runner (kernel 7.0-azure, bubblewrap 0.11.1: both bwrap processes stayed asleep
--- after their parent died), so the relay does not rely on it: after two refused probes in a row
--- (a missing file is an ordinary release and was handled above) it kills its parent, the agent,
--- which ends the sandbox's init and with it the pid namespace.
+-- Ending the sandbox with its Neovim is the job of the lifeline outside (lifeline.lua); this is the
+-- second line for a sandbox that lost its proxy some other way: after two refused probes in a row
+-- (a missing file is an ordinary release and was handled above) the relay kills its parent, the
+-- agent, which ends the sandbox's init and with it the pid namespace.
 local refused = 0
 local beat = uv.new_timer()
 beat:start(1000, 1000, function()
@@ -121,7 +124,7 @@ beat:start(1000, 1000, function()
       refused = refused + 1
       if refused >= 2 then
         pcall(uv.kill, parent, 9)
-        os.exit(0)
+        quit()
       end
     else
       refused = 0
@@ -136,4 +139,5 @@ if not f then
 end
 f:write("ok\n")
 f:close()
-uv.run()
+uv.run() -- until quit()
+os.exit(0)

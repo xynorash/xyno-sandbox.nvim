@@ -505,9 +505,34 @@ function M.plan(cmd, project, tmp_dir, opts)
   })
 end
 
---- The bwrap command line of a plan (pure).
+-- The process that keeps a sandbox from outliving its launcher and this Neovim (see its head).
+local LIFELINE = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h") .. "/lifeline.lua"
+
+local owner_start -- this Neovim's start time: with the pid, it names this process and no later one
+local function owner()
+  if not owner_start then
+    local f = io.open("/proc/self/stat", "rb")
+    local rest = f and f:read("*a"):match("^.*%) (.*)$")
+    if f then
+      f:close()
+    end
+    owner_start = rest and vim.split(rest, " ", { plain = true })[20]
+  end
+  return tostring(vim.uv.os_getpid()), owner_start or "0"
+end
+
+--- The command line of a plan: `env -i` with the passed variables, then the lifeline, then bwrap. The
+--- lifeline ties the sandbox to whoever runs the command AND to this Neovim; the same plan gives the
+--- same list within one Neovim.
 function M.argv(plan)
-  return plan_mod.argv(plan)
+  local a = plan_mod.argv(plan)
+  local at = 3 + #plan.env_pass -- env, -i, the variables; here bwrap starts
+  local pid, start = owner()
+  local keep = { vim.v.progpath, "-u", "NONE", "-i", "NONE", "--headless", "-l", LIFELINE, pid, start, "--" }
+  for i, v in ipairs(keep) do
+    table.insert(a, at + i - 1, v)
+  end
+  return a
 end
 
 --- The plan of `project` without any exception: what an exception would be measured against (is
@@ -1014,6 +1039,10 @@ function M.wrap(cmd, project, tmp_dir, opts)
   if plan.blocked then
     return nil, plan.blocked
   end
+  -- without its lifeline a sandbox could outlive its launcher: refuse rather than start one
+  if vim.fn.executable(vim.v.progpath) ~= 1 or not vim.uv.fs_stat(LIFELINE) then
+    return nil, "the sandbox cannot be tied to this Neovim (" .. vim.v.progpath .. " -l " .. LIFELINE .. ")"
+  end
   local netf
   if plan.net then
     local why
@@ -1069,7 +1098,7 @@ function M.wrap(cmd, project, tmp_dir, opts)
     end, h.proxy.decisions) or {}
   end
   live[h.id] = h
-  return plan_mod.argv(plan), nil, h
+  return M.argv(plan), nil, h
 end
 
 -- ------------------------------------------------------------- statusline
