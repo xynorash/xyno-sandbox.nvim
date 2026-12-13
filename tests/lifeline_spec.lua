@@ -604,6 +604,16 @@ end
 
 describe("a signal to the job during the start-up is not lost", function()
   local SIGNALS = { 1, 2, 3, 15 } -- HUP, INT, QUIT, TERM
+  local NAMES = { [1] = "SIGHUP", [2] = "SIGINT", [3] = "SIGQUIT", [15] = "SIGTERM" }
+
+  -- Neovim can act on the signal before the first line of any script (--cmd is the earliest there
+  -- is): seen on a loaded machine, a few rounds in a hundred. It then ends by itself, status 1, and
+  -- says which signal; nothing was started. Everything else must end by the signal.
+  local function ended_by_neovim_itself(r, sig)
+    return r.code == 1
+      and r.signal == 0
+      and r.stderr == ("Nvim: Caught deadly signal '%s'\nNvim: Finished.\n"):format(NAMES[sig])
+  end
 
   -- Neovim starts with handlers of its own: a signal sent before the lifeline's script runs is taken
   -- by them. Here the process sends it to itself before the script, so the case is certain.
@@ -634,11 +644,11 @@ describe("a signal to the job during the start-up is not lost", function()
   for _, sig in ipairs(SIGNALS) do
     it(("signal %d at random early moments ends the job with it, and the sandbox"):format(sig), function()
       local L = prepare_launch()
-      local failures = {}
+      local failures, by_neovim = {}, 0
       for i = 1, ITERS * 4 do
         local n = unique()
         local marker = "sleep " .. n .. " "
-        local job = vim.system(L.argv(n), { cwd = L.project, stdout = false, stderr = false })
+        local job = vim.system(L.argv(n), { cwd = L.project, stdout = false, text = true })
         -- most of the rounds inside Neovim's own start-up, the rest over the whole launch
         local span = i % 4 == 0 and L.up_ms * 1.3 or math.min(L.up_ms, 15)
         local delay = math.random() * span
@@ -648,7 +658,9 @@ describe("a signal to the job during the start-up is not lost", function()
         job:kill(sig)
         local r = job:wait(3000) -- not the timeout of job:wait: a job that is still there is killed there
         local why = survivors(marker, 3000)
-        if r.signal ~= sig or why then
+        local itself = ended_by_neovim_itself(r, sig)
+        by_neovim = by_neovim + (itself and 1 or 0)
+        if (r.signal ~= sig and not itself) or why then
           failures[#failures + 1] = ("#%d sent after %.1f ms: code %s signal %s %s"):format(
             i,
             delay,
@@ -663,6 +675,7 @@ describe("a signal to the job during the start-up is not lost", function()
       end
       L.handle.release()
       H.eq({}, failures, ("seed %d, start-up %d ms"):format(SEED, L.up_ms))
+      H.ok(by_neovim <= ITERS, ("%d of %d signals never reached the script"):format(by_neovim, ITERS * 4))
     end)
   end
 end)
