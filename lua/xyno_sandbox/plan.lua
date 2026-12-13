@@ -1756,6 +1756,44 @@ function M.claude_share_ok(rel)
   return true
 end
 
+-- ------------------------------------------------------------------ bridge
+
+--- The `bridge` option: { port, lock? } of the editor that starts the agent. The port is the one
+--- loopback port of the host the sandbox may reach (through a forwarder in this Neovim), the lock
+--- file is the one it reads to authenticate there (<config>/ide/<port>.lock, a regular file).
+--- Anything else is refused: neither can be used to reach another port or to show another file.
+--- @return table? bridge, string? why
+function M.validate_bridge(br, lstat_type)
+  local function no(why)
+    return nil, "IDE bridge refused: " .. why
+  end
+  if type(br) ~= "table" then
+    return no("it must be a table { port, lock }")
+  end
+  local port = br.port
+  if type(port) ~= "number" or port ~= math.floor(port) or port < 1024 or port > 65535 then
+    return no("the port must be an integer from 1024 to 65535")
+  end
+  if port == require("xyno_sandbox.net").PORT then
+    return no("port " .. port .. " is the network relay's own")
+  end
+  local lock = br.lock
+  if lock == nil then
+    return { port = port }
+  end
+  if type(lock) ~= "string" or lock:sub(1, 1) ~= "/" then
+    return no("the lock file must be an absolute path")
+  end
+  lock = M.normalize(lock)
+  if not lock:match("/ide/" .. port .. "%.lock$") then
+    return no("the lock file must be <config>/ide/" .. port .. ".lock")
+  end
+  if lstat_type(lock) ~= "file" then
+    return no("there is no lock file " .. lock)
+  end
+  return { port = port, lock = lock }
+end
+
 -- ------------------------------------------------------------------ build
 
 local function resolve_user_path(p, home, project)
@@ -1898,6 +1936,19 @@ function M.build(input)
       hosts = hosts,
       seen = seen,
     }
+  end
+
+  -- the IDE bridge of the launcher: one port of this editor's loopback, and its lock file
+  if input.bridge ~= nil then
+    local br, why = M.validate_bridge(input.bridge, lstat_type)
+    if br then
+      plan.bridge = br
+      if plan.net then
+        plan.net.bridge = { port = br.port, sock = plan.net.dir .. "/ide.sock" }
+      end
+    else
+      plan.blocked = why
+    end
   end
 
   -- the agent command
@@ -3391,6 +3442,14 @@ function M.ops(plan)
   for _, p in ipairs(plan.ephemeral or {}) do
     add("ephemeral", "claude sources these before running commands", "--tmpfs", p)
   end
+  local br = plan.bridge
+  if br and br.lock then
+    -- after every other mount: whatever showed the ide directory before is covered
+    local dir = br.lock:match("^(.*)/[^/]+$")
+    add("ide", "no other editor's lock file", "--tmpfs", dir)
+    add("ide", "this editor's lock file (its port and token), read-only", "--ro-bind", br.lock, br.lock)
+    add("ide", "nothing can be added next to it", "--remount-ro", dir)
+  end
   if plan.net then
     local n = plan.net
     -- the only way out: the proxy's socket directory (read-only), reached through the relay on the
@@ -3400,8 +3459,11 @@ function M.ops(plan)
     for _, name in ipairs({ "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy" }) do
       add("setenv", "route through the local relay", "--setenv", name, url)
     end
-    add("setenv", "no direct connections", "--setenv", "NO_PROXY", "")
-    add("setenv", "no direct connections", "--setenv", "no_proxy", "")
+    -- with an IDE bridge the loopback is not sent to the proxy: nothing but the relay's listeners is
+    -- there, the sandbox's network namespace is its own
+    local direct = n.bridge and "127.0.0.1,localhost" or ""
+    add("setenv", "no direct connections", "--setenv", "NO_PROXY", direct)
+    add("setenv", "no direct connections", "--setenv", "no_proxy", direct)
   end
   return ops
 end

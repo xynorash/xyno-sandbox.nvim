@@ -56,42 +56,57 @@ local function pump(a, b, done, abort)
   a:read_start(on_read)
 end
 
-local server = uv.new_tcp()
-local ok, err = server:bind("127.0.0.1", port)
-if not ok then
-  io.stderr:write("relay: cannot bind 127.0.0.1:" .. port .. ": " .. tostring(err) .. "\n")
-  os.exit(1)
-end
-local lok, lerr = server:listen(128, function(e)
-  if e then
-    return
+-- 127.0.0.1:`at` of the sandbox's loopback, piped into the unix socket `to` outside
+local function serve(at, to)
+  local server = uv.new_tcp()
+  local ok, err = server:bind("127.0.0.1", at)
+  if not ok then
+    io.stderr:write("relay: cannot bind 127.0.0.1:" .. at .. ": " .. tostring(err) .. "\n")
+    os.exit(1)
   end
-  local client = uv.new_tcp()
-  server:accept(client)
-  local up = uv.new_pipe(false)
-  up:connect(sock, function(cerr)
-    if cerr then
-      safe_close(up)
-      return safe_close(client)
+  local lok, lerr = server:listen(128, function(e)
+    if e then
+      return
     end
-    local n = 0
-    local function close_all()
-      safe_close(up)
-      safe_close(client)
-    end
-    local function done()
-      n = n + 1
-      if n == 2 then
-        close_all()
+    local client = uv.new_tcp()
+    server:accept(client)
+    local up = uv.new_pipe(false)
+    up:connect(to, function(cerr)
+      if cerr then
+        safe_close(up)
+        return safe_close(client)
       end
-    end
-    pump(client, up, done, close_all)
-    pump(up, client, done, close_all)
+      local n = 0
+      local function close_all()
+        safe_close(up)
+        safe_close(client)
+      end
+      local function done()
+        n = n + 1
+        if n == 2 then
+          close_all()
+        end
+      end
+      pump(client, up, done, close_all)
+      pump(up, client, done, close_all)
+    end)
   end)
-end)
-if not lok then
-  io.stderr:write("relay: cannot listen: " .. tostring(lerr) .. "\n")
-  os.exit(1)
+  if not lok then
+    io.stderr:write("relay: cannot listen: " .. tostring(lerr) .. "\n")
+    os.exit(1)
+  end
+end
+serve(port, sock)
+-- the IDE bridge of the launcher, when it asked for one: "PORT\tSOCKET" lines next to the proxy's socket
+local bridges = io.open((sock:match("^(.*/)") or "./") .. "bridges", "r")
+if bridges then
+  for line in bridges:lines() do
+    local at, to = line:match("^(%d+)\t(/.+)$")
+    if at then
+      serve(tonumber(at), to)
+    end
+  end
+  bridges:close()
 end
 -- lifetime
 local signals = {}

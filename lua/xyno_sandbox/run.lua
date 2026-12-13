@@ -31,13 +31,19 @@ function M.describe(st)
   return "refused: " .. st.reason .. hint
 end
 
+--- What "shown once" is remembered by: a launch with an IDE bridge allows more than one without,
+--- so it is shown once of its own.
+local function seen_key(project, opts)
+  return opts and opts.bridge and (project .. "\nide") or project
+end
+
 --- Should the preview be shown before this launch?
-function M.should_confirm(project)
+function M.should_confirm(project, opts)
   local mode = require("xyno_sandbox").config.preview
   if mode == "never" or not M.has_ui() then
     return false
   end
-  return mode == "always" or not store.seen(project)
+  return mode == "always" or not store.seen(seen_key(project, opts))
 end
 
 --- What the terminal the agent runs in provides (bwrap starts with an empty environment, so the
@@ -54,7 +60,11 @@ end
 --- @param project string
 --- @param tmp_dir string
 --- @param cb fun(ok: boolean, plan: table|string|nil, once: table[]|nil)
-function M.confirm(cmd, project, tmp_dir, cb)
+--- @param opts? { env?: table<string,string>, cwd?: string, bridge?: table }  what the launch adds
+---   (the same as wrap() takes), so that the plan shown is the plan that runs
+function M.confirm(cmd, project, tmp_dir, cb, opts)
+  opts = opts or {}
+  local env = vim.tbl_extend("force", opts.env or {}, terminal_env())
   local sandbox = require("xyno_sandbox")
   M.last_cmd = { cmd[1] }
   for _, a in ipairs(cmd) do
@@ -66,19 +76,20 @@ function M.confirm(cmd, project, tmp_dir, cb)
   if st.mode == "refused" then
     return cb(false, st.reason .. (st.hint and (" (" .. st.hint .. ")") or ""))
   end
-  if not M.should_confirm(project) then
-    return cb(true, sandbox.plan(cmd, project, tmp_dir, { env = terminal_env() }), {})
+  local function build(once)
+    return sandbox.plan(cmd, project, tmp_dir, { exceptions = once, env = env, cwd = opts.cwd, bridge = opts.bridge })
+  end
+  if not M.should_confirm(project, opts) then
+    return cb(true, build(nil), {})
   end
   require("xyno_sandbox.ui").show({
     project = project,
     confirm = true,
     status = sandbox.status,
-    build = function(once)
-      return sandbox.plan(cmd, project, tmp_dir, { exceptions = once, env = terminal_env() })
-    end,
+    build = build,
     on_done = function(go, plan, once)
       if go then
-        store.mark_seen(project)
+        store.mark_seen(seen_key(project, opts))
         cb(true, plan, once)
       else
         cb(false, "cancelled")

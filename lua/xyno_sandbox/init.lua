@@ -502,6 +502,7 @@ function M.plan(cmd, project, tmp_dir, opts)
     exceptions = excs,
     nvim = vim.v.progpath,
     state_dir = store.dir(),
+    bridge = opts.bridge,
   })
 end
 
@@ -797,6 +798,9 @@ local function release(h)
   if h.proxy then
     pcall(h.proxy.close)
   end
+  if h.bridge then
+    pcall(h.bridge.close)
+  end
   if h.net_dir then
     vim.fn.delete(h.net_dir, "rf")
   end
@@ -1069,14 +1073,30 @@ local function start_net(plan, project)
   if not proxy then
     return fail(tostring(err))
   end
-  return { proxy = proxy, net_dir = n.dir }
+  local bridge
+  if n.bridge then
+    local why
+    bridge, why = require("xyno_sandbox.net").forward(n.bridge.sock, n.bridge.port)
+    local list = bridge and io.open(n.dir .. "/bridges", "wb")
+    if not list then
+      proxy.close()
+      if bridge then
+        bridge.close()
+      end
+      return fail("the IDE bridge could not be set up: " .. tostring(why or "cannot write its port list"))
+    end
+    list:write(("%d\t%s\n"):format(n.bridge.port, n.bridge.sock))
+    list:close()
+  end
+  return { proxy = proxy, net_dir = n.dir, bridge = bridge }
 end
 
 --- @param cmd string[] command to wrap
 --- @param project string project root (writable)
 --- @param tmp_dir string scratch dir of the agent (writable)
---- @param opts? { plan?: table, exceptions?: table[] }  plan: a plan from M.plan() (the one the
----   operator saw; rebuilt when the files it assumed absent appeared meanwhile)
+--- @param opts? { plan?: table, exceptions?: table[], env?: table, cwd?: string, bridge?: table }
+---   plan: a plan from M.plan() (the one the operator saw; rebuilt when the files it assumed absent
+---   appeared meanwhile); bridge: { port, lock? } of an IDE server of this editor (plan.validate_bridge)
 --- @return string[]? wrapped command (the same table when explicitly unsandboxed); nil when refused
 --- @return string? reason
 --- @return table? handle  { plan, release() }: call release() when the process ended (removes the
@@ -1107,7 +1127,7 @@ function M.wrap(cmd, project, tmp_dir, opts)
     )
     plan = nil
   end
-  plan = plan or M.plan(cmd, project, tmp_dir, { exceptions = excs, env = opts.env })
+  plan = plan or M.plan(cmd, project, tmp_dir, { exceptions = excs, env = opts.env, cwd = opts.cwd, bridge = opts.bridge })
   if plan.blocked then
     return nil, plan.blocked
   end
@@ -1129,7 +1149,7 @@ function M.wrap(cmd, project, tmp_dir, opts)
   local h = { id = next_id, plan = plan, temp = temp, snapshot = guard.snapshot(project) }
   h.git_before = guard.git_top(plan.git_audit)
   if netf then
-    h.proxy, h.net_dir = netf.proxy, netf.net_dir
+    h.proxy, h.net_dir, h.bridge = netf.proxy, netf.net_dir, netf.bridge
   end
   local items = {}
   for _, m in ipairs(plan.masks) do
@@ -1172,6 +1192,139 @@ function M.wrap(cmd, project, tmp_dir, opts)
   end
   live[h.id] = h
   return M.argv(plan), nil, h
+end
+
+-- --------------------------------------------------------------- read view
+
+local function under(p, dir)
+  return dir == "/" or p == dir or p:sub(1, #dir + 1) == dir .. "/"
+end
+
+--- The real path of an absolute `path` whose last components may not exist yet. nil: it cannot be
+--- told where it would lead (relative, "..", a dangling link).
+local function real_path(path)
+  if type(path) ~= "string" or path:sub(1, 1) ~= "/" or path:find("%z") then
+    return nil
+  end
+  local real = vim.uv.fs_realpath(path)
+  if real then
+    return real
+  end
+  local tail = {}
+  local at = path:gsub("/+$", "")
+  while true do
+    local dir, name = at:match("^(.*)/([^/]+)$")
+    if not name or name == "." or name == ".." or vim.uv.fs_lstat(at) then
+      return nil
+    end
+    table.insert(tail, 1, name)
+    at = dir
+    local base = vim.uv.fs_realpath(at == "" and "/" or at)
+    if base then
+      return (base == "/" and "" or base) .. "/" .. table.concat(tail, "/")
+    end
+  end
+end
+
+--- What the sandbox of `plan` gets when it opens `path` itself: the real path and "rw" or "ro"; nil
+--- when it cannot read the file (hidden, not mounted, another view). Computed from the very mounts of
+--- the command line, in the order bwrap applies them. An editor integration that shows files to the
+--- agent asks this, so it shows nothing the agent could not read on its own.
+--- /proc, /sys and /dev are always refused: there they would be the EDITOR's own.
+function M.sees(plan, path)
+  if not plan or plan.mode ~= "bwrap" then
+    return nil
+  end
+  local real = real_path(path)
+  if not real or under(real, "/proc") or under(real, "/sys") or under(real, "/dev") then
+    return nil
+  end
+  local state = "ro"
+  for _, op in ipairs(plan_mod.ops(plan)) do
+    for _, o in ipairs(plan_mod.split_options(op.args)) do
+      local flag_, a, b = o[1], o[2], o[3]
+      if flag_ == "--ro-bind" or flag_ == "--bind" then
+        if under(real, vim.uv.fs_realpath(b) or b) then
+          state = a == b and (flag_ == "--bind" and "rw" or "ro") or nil
+        end
+      elseif flag_ == "--tmpfs" or flag_ == "--dev" or flag_ == "--proc" then
+        if under(real, vim.uv.fs_realpath(a) or a) then
+          state = nil
+        end
+      end
+    end
+  end
+  if not state then
+    return nil
+  end
+  return real, state
+end
+
+local O_RDONLY, O_WRONLY, O_CREAT, O_NONBLOCK, O_CLOEXEC = 0, 1, 0x40, 0x800, 0x80000
+local RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS = 0x02, 0x04
+local SYS_OPENAT2 = 437 -- the same number on every architecture
+local VISIBLE_MAX = 32 * 1024 * 1024
+
+--- open() of a path that must not pass through ANY symlink, also one put there after it was checked.
+local function open_real(path, flags, mode)
+  local ffi = require("ffi")
+  pcall(ffi.cdef, "long syscall(long number, ...);")
+  pcall(ffi.cdef, "typedef struct { uint64_t flags, mode, resolve; } xyno_open_how;")
+  local how = ffi.new("xyno_open_how")
+  how.flags, how.mode, how.resolve = flags + O_CLOEXEC, mode or 0, RESOLVE_NO_SYMLINKS + RESOLVE_NO_MAGICLINKS
+  local fd = tonumber(ffi.C.syscall(SYS_OPENAT2, ffi.new("long", -100), path, how, ffi.new("size_t", ffi.sizeof(how))))
+  if fd < 0 then
+    return nil, "cannot open " .. path .. " (errno " .. ffi.errno() .. ")"
+  end
+  local st = vim.uv.fs_fstat(fd)
+  if not st or st.type ~= "file" then
+    vim.uv.fs_close(fd)
+    return nil, path .. " is not a regular file"
+  end
+  return fd, st
+end
+
+--- The bytes of `path` as the sandbox of `plan` would read them itself, or nil, why.
+function M.read_visible(plan, path)
+  local real = M.sees(plan, path)
+  if not real then
+    return nil, "not visible to the sandbox: " .. tostring(path)
+  end
+  local fd, st = open_real(real, O_RDONLY + O_NONBLOCK)
+  if not fd then
+    return nil, st
+  end
+  if st.size > VISIBLE_MAX then
+    vim.uv.fs_close(fd)
+    return nil, real .. " is too large"
+  end
+  local data = st.size > 0 and vim.uv.fs_read(fd, st.size, 0) or ""
+  vim.uv.fs_close(fd)
+  return data, real
+end
+
+--- Write `data` to `path` when the sandbox of `plan` could write it itself. true, or false, why.
+function M.write_visible(plan, path, data)
+  local real, mode = M.sees(plan, path)
+  if not real or mode ~= "rw" then
+    return false, "not writable inside the sandbox: " .. tostring(path)
+  end
+  local fd, why = open_real(real, O_WRONLY + O_CREAT + O_NONBLOCK, tonumber("644", 8))
+  if not fd then
+    return false, why
+  end
+  local ok = vim.uv.fs_ftruncate(fd, 0)
+  local at = 0
+  while ok and at < #data do
+    local n = vim.uv.fs_write(fd, data:sub(at + 1), at)
+    ok = n and n > 0
+    at = at + (n or 0)
+  end
+  vim.uv.fs_close(fd)
+  if not ok then
+    return false, "could not write " .. real
+  end
+  return true
 end
 
 -- ------------------------------------------------------------- statusline
@@ -1235,8 +1388,8 @@ function M.setup(opts)
 end
 
 --- The launch-time policy preview and confirm (see xyno_sandbox.run.confirm).
-function M.confirm(cmd, project, tmp_dir, cb)
-  return require("xyno_sandbox.run").confirm(cmd, project, tmp_dir, cb)
+function M.confirm(cmd, project, tmp_dir, cb, opts)
+  return require("xyno_sandbox.run").confirm(cmd, project, tmp_dir, cb, opts)
 end
 
 --- Run `cmd` wrapped in a terminal split (see xyno_sandbox.run).
