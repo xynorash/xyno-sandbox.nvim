@@ -160,7 +160,7 @@ describe("the guard of the project's names", function()
     local n = tostring(uv.os_getpid()) .. "7712"
     -- (echo is the shell's own: it needs no library to be opened, which would fail too)
     local script =
-      "sleep 5; mkdir after && echo MADE; echo x > after2 && echo MADE; read y < before && echo READ; echo done"
+      "echo up > up; sleep 5; mkdir after && echo MADE; echo x > after2 && echo MADE; read y < before && echo READ; echo done"
     vim.fn.writefile({ "there" }, project .. "/before")
     local argv, h = wrapped({ "sh", "-c", script, "marker-" .. n }, project, H.tmpdir())
     local job = vim.system(argv, { cwd = project, text = true })
@@ -179,10 +179,9 @@ describe("the guard of the project's names", function()
     H.ok(
       vim.wait(20000, function()
         local all = lifelines()
-        -- the agent's own shell is up: the words of the script, with no lifeline or bwrap before them
-        local agent = vim.iter(H.procs("marker-" .. n)):any(function(p)
-          return p[2]:match("^sh %-c sleep") ~= nil
-        end)
+        -- the agent's own shell is running the script (its command line shows before it has opened its
+        -- libraries, and every open goes through the supervisor)
+        local agent = uv.fs_stat(project .. "/up") ~= nil
         for pid, parent in pairs(all) do
           -- front -> holder -> guard: the guard's parent and grandparent are both lifeline processes
           if all[parent] and all[all[parent]] then

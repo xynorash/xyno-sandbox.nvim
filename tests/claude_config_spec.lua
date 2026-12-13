@@ -73,6 +73,8 @@ local function a_user(project, over)
   local quiet, active = DOT .. "/plugins/cache/m/quiet/1", DOT .. "/plugins/cache/m/active/1"
   home_file(quiet .. "/commands/q.md", "quiet\n")
   home_file(active .. "/hooks/hooks.json", "{}")
+  home_file(DOT .. "/plugins/data/m/memory.jsonl", "TOPSECRET said in another project\n")
+  home_file(DOT .. "/hooks/notify.sh", "echo notify\n")
   home_file(
     DOT .. "/plugins/installed_plugins.json",
     vim.json.encode({
@@ -120,7 +122,7 @@ after_each(function()
     end
   end
   made = {}
-  for _, d in ipairs({ "commands", "skills", "plugins", "projects/-other-project" }) do
+  for _, d in ipairs({ "commands", "skills", "plugins", "hooks", "projects/-other-project" }) do
     vim.fn.delete(DOT .. "/" .. d, "rf")
   end
 end)
@@ -182,6 +184,8 @@ describe("the user's Claude configuration in the sandbox", function()
     H.eq("", seen.files["skills/fmt/notes.md"], "a token inside what is shown")
     H.eq(nil, seen.files["projects/-other-project/session.jsonl"])
     H.eq(nil, seen.files["history.jsonl"])
+    H.eq(nil, seen.files["plugins/data/m/memory.jsonl"], "what plugins keep")
+    H.eq(nil, seen.files["hooks/notify.sh"], "no hook approved")
     local s = seen.settings
     H.eq("opus", s.model)
     H.eq({ deny = { "Read(./vault)" } }, s.permissions)
@@ -223,6 +227,7 @@ describe("the user's Claude configuration in the sandbox", function()
     end
     local seen = claude(project, approved)
     H.eq({ "hook-ran" }, seen.hooks_ran)
+    H.eq("echo notify\n", seen.files["hooks/notify.sh"], "the scripts of an approved hook")
     H.eq(nil, seen.settings.statusLine, "not approved")
     H.eq(true, seen.settings.enabledPlugins["active@m"])
     H.eq("docs-server", seen.mcp.docs.command)

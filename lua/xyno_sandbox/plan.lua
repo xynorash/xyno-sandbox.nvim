@@ -2631,7 +2631,14 @@ function M.build(input)
         end
       end
     end
-    for _, name in ipairs(agent_config.SHARED) do
+    local names = vim.list_extend({}, agent_config.SHARED)
+    for _, it in ipairs(items) do
+      if it.kind == "hook" and it.approved then
+        names[#names + 1] = agent_config.HOOK_SCRIPTS -- the scripts an approved hook runs
+        break
+      end
+    end
+    for _, name in ipairs(names) do
       local path = dot .. "/" .. name
       local ty = exists(path) and probes.stat_type(path)
       if ty == "file" then

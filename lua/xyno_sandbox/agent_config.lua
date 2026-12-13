@@ -4,7 +4,9 @@
 -- the approval names that exact definition, so a changed one is asked again.
 local M = {}
 
---- Shown read-only below ~/.claude, when there.
+--- Shown read-only below ~/.claude, when there. Of plugins/ only the installed code and the two indexes:
+--- plugins/data and the rest is state that plugins keep, which can hold what was said in other projects.
+--- hooks/ only once a hook was approved (M.HOOK_SCRIPTS).
 M.SHARED = {
   "CLAUDE.md",
   "commands",
@@ -12,9 +14,12 @@ M.SHARED = {
   "skills",
   "output-styles",
   "rules",
-  "plugins",
-  "hooks",
+  "plugins/cache",
+  "plugins/marketplaces",
+  "plugins/installed_plugins.json",
+  "plugins/known_marketplaces.json",
 }
+M.HOOK_SCRIPTS = "hooks"
 
 -- settings.json keys that are dropped whatever is approved: programs that PRODUCE credentials, and the
 -- switch that would approve every project MCP server without a question.

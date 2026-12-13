@@ -307,7 +307,7 @@ What it costs and changes, measured (Linux 7.3, x86_64):
 
 By default the agent sees of `~/.claude` only its login and this project's transcripts, so it does not behave like your own `claude`. With `claude_config = true` it also gets, read-only:
 
-- `CLAUDE.md`, `commands/`, `agents/`, `skills/`, `output-styles/`, `rules/`, `plugins/` and `hooks/` (and the targets of links in them, never a credential path). Inside them, secret names (the project list, also a source file called `secrets.ts`; let one through with `policy.secret_allow`) and files with a known token format are hidden. A `CLAUDE.md` with a token is left out.
+- `CLAUDE.md`, `commands/`, `agents/`, `skills/`, `output-styles/`, `rules/` and the installed plugins (`plugins/cache`, `plugins/marketplaces` and their two indexes; never `plugins/data`, which can hold what was said in other projects), and `hooks/` once a hook is approved (also the targets of links in these, never a credential path). Inside them, secret names (the project list, also a source file called `secrets.ts`; let one through with `policy.secret_allow`) and files with a known token format are hidden. A `CLAUDE.md` with a token is left out.
 - `settings.json` as a copy without `apiKeyHelper` and the other commands that produce credentials, without `env` variables the sandbox would strip, without strings that are a token or a URL with a password, and without `enableAllProjectMcpServers`.
 - `~/.claude.json` (the private copy, as always).
 
