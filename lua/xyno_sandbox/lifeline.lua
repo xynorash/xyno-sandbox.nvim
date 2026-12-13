@@ -1,5 +1,6 @@
 -- Runs OUTSIDE the sandbox, as the job the launcher starts:
---   env -i <passed env> nvim -u NONE -i NONE --headless --cmd <run this script> -l /dev/null OWNER_PID OWNER_START -- bwrap ...
+--   env -i <passed env> [perl FRONT --] nvim -u NONE -i NONE --headless --cmd <run this script>
+--     -l /dev/null OWNER_PID OWNER_START FRONT_PID -- bwrap ...
 -- The script is run before anything else of Neovim's start-up (--cmd), from the copy the owning
 -- Neovim holds in a sealed memory file: what is on disk now (which an agent may have rewritten) is
 -- never run here.
@@ -11,8 +12,11 @@
 --   * the outer bwrap dies before pid 1 armed it: pid 1 and the agent run on forever;
 --   * the outer bwrap dies before it let the clone continue: the clone stays blocked forever.
 --
--- So two processes of our own keep the sandbox, neither of them visible inside it:
---   front (the job the launcher sees) holds the write end of a pipe, and nothing else does;
+-- The job the launcher sees is a small perl process (init.FRONT_PERL, the "job front") with no work
+-- but to pass a stop on and to end as this script did or by the signal it got; FRONT_PID names it.
+-- Where there is no perl this script is the job itself. Below it two processes of our own keep the
+-- sandbox, none of them visible inside it:
+--   front (this script) holds the write end of a pipe, and nothing else does;
 --   holder (a fork of front, in a session of its own, so a signal to the job's process group does not
 --   reach it) is a child subreaper: every process of the sandbox is its descendant and stays one
 --   whatever dies in between. It starts bwrap and watches the pipe (front is gone), front's parent (the
@@ -400,12 +404,24 @@ local function front()
   -- the environment this process was given, before Neovim added to its own copy of it
   local env = vim.split(slurp("/proc/self/environ") or "", "\0", { plain = true, trimempty = true })
   local owner_pid, owner_start = tonumber(arg[1]), arg[2]
-  local cmd = vim.list_slice(arg, 4)
-  if not owner_pid or not owner_start or arg[3] ~= "--" or #cmd == 0 then
-    say("usage: lifeline.lua OWNER_PID OWNER_START -- COMMAND...")
+  local cmd = vim.list_slice(arg, 5)
+  if not owner_pid or not owner_start or not arg[3] or arg[4] ~= "--" or #cmd == 0 then
+    say("usage: lifeline.lua OWNER_PID OWNER_START FRONT_PID -- COMMAND...")
     return NOT_STARTED
   end
-  local launcher = C.getppid()
+  -- the job front, our parent (nil: this script is the job itself); the launcher is the job's parent
+  local job = tonumber(arg[3])
+  local job_start, launcher
+  if job then
+    local _, parent, started = stat(job)
+    if C.getppid() ~= job or not started then
+      say("the process that started the sandbox is gone, nothing was started")
+      return NOT_STARTED
+    end
+    job_start, launcher = started, parent
+  else
+    launcher = C.getppid()
+  end
   local _, _, launcher_start = stat(launcher)
   -- Neovim's own RPC socket and the directory made for it: nothing may connect, and a kill -9 of this
   -- process must not leave them behind
@@ -427,7 +443,14 @@ local function front()
     local reaper = adopter()
     orphaned = reaper == nil or (launcher == reaper and is_ancestor(launcher, owner_pid))
   end
-  if C.getppid() ~= launcher or orphaned or not launcher_start then
+  local parent_now = C.getppid()
+  if job then
+    local _, above = stat(job)
+    orphaned = orphaned or parent_now ~= job or above ~= launcher
+  else
+    orphaned = orphaned or parent_now ~= launcher
+  end
+  if orphaned or not launcher_start then
     say("the process that started the sandbox is gone, nothing was started")
     return NOT_STARTED
   end
@@ -453,6 +476,9 @@ local function front()
     local ok, code = pcall(function()
       assert(become_subreaper(), "cannot become a child subreaper")
       local watched = { { pid = launcher, start = launcher_start }, { pid = owner_pid, start = owner_start } }
+      if job then
+        watched[#watched + 1] = { pid = job, start = job_start }
+      end
       return holder(ends[0], watched, cmd, envp)
     end)
     if not ok then

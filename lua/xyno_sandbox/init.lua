@@ -593,18 +593,69 @@ local LOADER = table.concat({
   'io.stderr:write("xyno-sandbox: lifeline.lua: " .. tostring(why) .. "\\n"); os.exit(125)',
 }, " ")
 
---- The command line of a plan: `env -i` with the passed variables, then the lifeline, then bwrap. The
---- lifeline ties the sandbox to whoever runs the command AND to this Neovim; the same plan gives the
---- same list within one Neovim.
+-- The job is a few lines of perl, with the lifeline below it. Neovim, which runs the lifeline,
+-- installs signal handlers of its own while it starts and acts on them before the first line of any
+-- script: a job signalled right then ended with status 1. perl has the default actions until this
+-- blocks the signals (one that comes before ends the job by itself, and nothing was started yet), and
+-- from then on none can be lost: it is read only inside sigsuspend. It passes a stop on (as TERM),
+-- waits for the lifeline to have taken the sandbox down and ends as the lifeline did, or by the signal
+-- it got. A shell cannot do this: bash ignores SIGQUIT until a trap names it, and a TERM sent to its
+-- not-yet-exec'd child is swallowed. -t ignores PERL5LIB and PERL5OPT (they could name a directory an
+-- agent writes), -X silences the taint warnings it adds. "@ARGV" is the lifeline's command; its
+-- argument "@xyno-front-pid@" is replaced by this process's pid.
+M.FRONT_PERL = [[use POSIX ();
+my @stop = (POSIX::SIGHUP(), POSIX::SIGINT(), POSIX::SIGQUIT(), POSIX::SIGTERM());
+my $held = POSIX::SigSet->new(@stop, POSIX::SIGCHLD());
+my $none = POSIX::SigSet->new();
+POSIX::sigprocmask(POSIX::SIG_BLOCK(), $held) or exit 125;
+my $got;
+for my $n (@stop, POSIX::SIGCHLD()) {
+  my $action = POSIX::SigAction->new(sub { $got = $n if !$got && $n != POSIX::SIGCHLD() }, $none, 0);
+  $action->safe(1);
+  POSIX::sigaction($n, $action) or exit 125;
+}
+for (@ARGV) { if ($_ eq "\@xyno-front-pid\@") { $_ = $$; last } }
+my $pid = fork();
+exit 125 unless defined $pid;
+if (!$pid) {
+  POSIX::sigaction($_, POSIX::SigAction->new("DEFAULT", $none, 0)) for @stop, POSIX::SIGCHLD();
+  POSIX::sigprocmask(POSIX::SIG_SETMASK(), $none);
+  exec { $ARGV[0] } @ARGV;
+  exit 127;
+}
+my $told;
+until (waitpid($pid, POSIX::WNOHANG()) == $pid) {
+  if ($got && !$told) { kill "TERM", $pid; $told = 1 }
+  POSIX::sigsuspend($none);
+}
+my $status = $?;
+my $by = $got || ($status & 127);
+if ($by) {
+  POSIX::sigaction($by, POSIX::SigAction->new("DEFAULT", $none, 0));
+  POSIX::sigprocmask(POSIX::SIG_SETMASK(), $none);
+  kill $by, $$;
+  exit 128 + $by;
+}
+exit $status >> 8;]]
+
+-- perl from the directories a sandboxed agent can never write, not whatever $PATH names first.
+-- (A field so that a spec can take it away.) Without one the job is the lifeline itself, as before:
+-- a signal that Neovim acts on before the script then ends it with status 1, nothing started.
+M.front_perl = vim.iter({ "/usr/bin/perl", "/bin/perl", "/run/current-system/sw/bin/perl" }):find(function(p)
+  return vim.fn.executable(p) == 1
+end)
+
+--- The command line of a plan: `env -i` with the passed variables, then the job's front, the lifeline
+--- and bwrap. The lifeline ties the sandbox to whoever runs the command AND to this Neovim; the same
+--- plan gives the same list within one Neovim.
 function M.argv(plan)
   local a = plan_mod.argv(plan, true)
   local at = 3 + #plan.env_pass -- env, -i, the variables; here bwrap starts
   local pid, start = owner()
-  local keep = { vim.v.progpath, "-u", "NONE", "-i", "NONE", "--headless" }
-  vim.list_extend(
-    keep,
-    { "--cmd", "lua " .. LOADER:format(assert(lifeline_path())), "-l", "/dev/null", pid, start, "--" }
-  )
+  local keep = M.front_perl and { M.front_perl, "-t", "-X", "-e", M.FRONT_PERL, "--" } or {}
+  vim.list_extend(keep, { vim.v.progpath, "-u", "NONE", "-i", "NONE", "--headless" })
+  vim.list_extend(keep, { "--cmd", "lua " .. LOADER:format(assert(lifeline_path())) })
+  vim.list_extend(keep, { "-l", "/dev/null", pid, start, "@xyno-front-pid@", "--" })
   for i, v in ipairs(keep) do
     table.insert(a, at + i - 1, v)
   end
