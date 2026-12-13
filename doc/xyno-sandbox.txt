@@ -149,6 +149,13 @@ policy                  table, default {}
       claude_share names below ~/.claude shown read-only in the sandbox (default
                    none; the login and this project's transcripts are always there)
 
+  claude_config false (default); true: the agent gets your ~/.claude settings
+      (a copy without credentials), CLAUDE.md, commands, agents, skills,
+      output-styles, rules and plugins, read-only with secrets hidden. Hooks,
+      MCP servers and plugins that run something start only once approved in
+      the preview (logged). Folder trust is kept per project for sandbox runs.
+      README "Your Claude configuration"
+
 `sandbox` and `allow_unsandboxed` may also be functions returning the boolean.
 
 Mapping from xynovim: `vim.g.xynovim_99_sandbox = false` is

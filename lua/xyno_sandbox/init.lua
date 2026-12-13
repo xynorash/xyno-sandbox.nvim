@@ -43,6 +43,7 @@ M.config = {
   strip_skip_permissions = false, -- true: remove --dangerously-skip-permissions from the command
   home = "allowlist", -- "allowlist": $HOME is empty except explicitly allowed paths | "denylist": all of $HOME readable except the hidden credential paths
   expert_exceptions = false, -- true: "env" exceptions for variables that decide which code runs (LD_PRELOAD, PATH, ...) may be approved
+  claude_config = false, -- true: the agent also gets your Claude settings, CLAUDE.md, commands, agents, skills, rules and plugins (read-only, without secrets); what runs by itself only once approved in the preview
   network = "filtered", -- "filtered" (default-deny egress, allowlist) | "open" (no restriction, shown as OPEN)
   allow_hosts = nil, -- nil: the default list (xyno_sandbox.default_hosts); a list REPLACES it
   policy = {}, -- additive policy lists, see validate_opts()
@@ -152,6 +153,7 @@ function M.validate_opts(opts)
     allow_hosts = true,
     home = true,
     expert_exceptions = true,
+    claude_config = true,
   }
   for k in pairs(opts) do
     if not known[k] then
@@ -172,6 +174,9 @@ function M.validate_opts(opts)
   end
   if opts.expert_exceptions ~= nil and type(opts.expert_exceptions) ~= "boolean" then
     errs[#errs + 1] = "expert_exceptions must be a boolean"
+  end
+  if opts.claude_config ~= nil and type(opts.claude_config) ~= "boolean" then
+    errs[#errs + 1] = "claude_config must be a boolean"
   end
   if opts.allow_hosts ~= nil then
     str_list("allow_hosts", opts.allow_hosts, errs, function(e)
@@ -359,6 +364,7 @@ local function cfg_view()
     strip_skip_permissions = M.config.strip_skip_permissions == true,
     home = flag("home") == "denylist" and "denylist" or "allowlist",
     expert_exceptions = flag("expert_exceptions") == true,
+    claude_config = flag("claude_config") == true,
   }
 end
 
@@ -463,6 +469,7 @@ local function aux_paths()
   return {
     empty = vim.fn.tempname() .. ".empty",
     claude_json = vim.fn.tempname() .. ".claude.json",
+    claude_settings = vim.fn.tempname() .. ".claude-settings.json",
     net_dir = net_dir(),
     git_dir = vim.fn.tempname() .. ".git",
     -- without this machine's system call table there is nothing to supervise
@@ -910,11 +917,41 @@ local function sweep(h)
   end
 end
 
+--- The folder-trust answers of the run, from the agent's private copy of its config, kept in this
+--- plugin's own state (never written to the real ~/.claude.json: an agent writes the copy, and trust there
+--- would let a project's hooks run OUTSIDE the sandbox).
+local function keep_trust(plan)
+  local c = plan.claude_json
+  local f = c and io.open(c.copy, "rb")
+  if not f then
+    return
+  end
+  local ok, data = pcall(vim.json.decode, f:read("*a"))
+  f:close()
+  local projects = ok and type(data) == "table" and type(data.projects) == "table" and data.projects
+  if not projects then
+    return
+  end
+  local agent_config = require("xyno_sandbox.agent_config")
+  local found = agent_config.trust_of(projects[vim.uv.fs_realpath(plan.project) or plan.project])
+    or agent_config.trust_of(projects[plan.project])
+  if found and store.set_trust(plan.project, found) then
+    store.log({
+      project = plan.project,
+      kind = "trust",
+      value = table.concat(vim.fn.sort(vim.tbl_keys(found)), ","),
+      decision = "recorded",
+      scope = "project",
+    })
+  end
+end
+
 local function release(h)
   if h.released then
     return
   end
   h.released = true
+  pcall(keep_trust, h.plan)
   live[h.id] = nil
   if h.proxy then
     pcall(h.proxy.close)
@@ -1052,18 +1089,42 @@ end
 --- sandbox gets holds the current project's entry only. A file that does not parse is not shared at
 --- all (the agent then starts from a fresh config). The copy is private (0600).
 --- @return boolean
-function M.write_scrubbed_claude_json(src, dest, project)
+function M.write_scrubbed_claude_json(src, dest, project, approved)
   local f = io.open(src, "rb")
-  if not f then
-    return false
+  local raw = f and f:read("*a")
+  if f then
+    f:close()
   end
-  local raw = f:read("*a")
-  f:close()
-  local ok, data = pcall(vim.json.decode, raw)
+  local trust = store.trust(project)
+  -- no config yet, and something to give the agent all the same
+  local ok, data = pcall(vim.json.decode, raw or ((approved or trust) and "{}" or ""))
   if not ok or type(data) ~= "table" or vim.islist(data) and #data > 0 then
     return false -- (a list, a number, null: not a config; the agent starts from a fresh one)
   end
-  data = require("xyno_sandbox.sanitize").claude_json(data, { project, vim.uv.fs_realpath(project) })
+  local agent_config = require("xyno_sandbox.agent_config")
+  local mcp = approved
+    and function(servers)
+      return agent_config.servers(servers, approved, function(name, value)
+        return #plan_mod.scrub_names({ [name] = value }, false, (M.config.policy or {}).scrub) > 0
+          or #require("xyno_sandbox.scan").text(value) > 0
+      end)
+    end
+  local keys = { project, vim.uv.fs_realpath(project) }
+  data = require("xyno_sandbox.sanitize").claude_json(data, keys, mcp)
+  -- what was answered in an earlier sandbox run of this project (folder trust)
+  if trust then
+    if type(data.projects) ~= "table" or next(data.projects) == nil then
+      data.projects = {}
+    end
+    local key = keys[2] or keys[1]
+    local entry = type(data.projects[key]) == "table" and data.projects[key] or {}
+    for k, v in pairs(trust) do
+      if entry[k] == nil or entry[k] == false or (type(entry[k]) == "table" and next(entry[k]) == nil) then
+        entry[k] = v
+      end
+    end
+    data.projects[key] = entry
+  end
   local out = assert(vim.uv.fs_open(dest, "w", tonumber("600", 8)))
   vim.uv.fs_write(out, vim.json.encode(data))
   vim.uv.fs_close(out)
@@ -1083,12 +1144,19 @@ local function prepare(plan)
   if plan.claude_json then
     -- a private COPY: it works, but nothing the sandbox writes reaches the real file
     local c = plan.claude_json
-    local ok = M.write_scrubbed_claude_json(c.src, c.copy, c.project)
+    local ok = M.write_scrubbed_claude_json(c.src, c.copy, c.project, c.approved)
     if ok then
       temp[#temp + 1] = c.copy
     else
       plan.claude_json = nil
     end
+  end
+  local settings = plan.claude and plan.claude.config and plan.claude.config.settings
+  if settings then
+    local out = assert(vim.uv.fs_open(settings.copy, "w", tonumber("600", 8)))
+    vim.uv.fs_write(out, vim.json.encode(settings.data))
+    vim.uv.fs_close(out)
+    temp[#temp + 1] = settings.copy
   end
   if plan.needs.git_dir then
     vim.fn.mkdir(plan.needs.git_dir, "p", tonumber("700", 8))

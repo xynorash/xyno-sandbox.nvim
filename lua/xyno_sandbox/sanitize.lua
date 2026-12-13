@@ -146,13 +146,19 @@ local function scrub_mcp(servers)
   return servers
 end
 
+--- `v` without credential keys, token strings and URL user info (at any depth).
+function M.scrub(v)
+  return scrub_value(v, 0)
+end
+
 --- The decoded ~/.claude.json for the sandbox: only the entries of `project_keys` stay of `projects`,
 --- the account's keys, email and name, MCP server credentials (env, headers) and every string that
 --- is a known token format or has credentials in a URL are removed.
 --- @param data table decoded JSON (modified)
 --- @param project_keys string[] the project directory spellings
+--- @param mcp? fun(servers: table): table?  which MCP servers go in, and how (else: all, without credentials)
 --- @return table
-function M.claude_json(data, project_keys)
+function M.claude_json(data, project_keys, mcp)
   if type(data) ~= "table" or vim.islist(data) and #data > 0 then
     return vim.empty_dict() -- not a JSON object (null, a number, a list...): nothing of it is kept
   end
@@ -166,14 +172,32 @@ function M.claude_json(data, project_keys)
     data.projects = next(keep) and keep or vim.empty_dict()
     for _, entry in pairs(data.projects) do
       if type(entry) == "table" then
-        entry.mcpServers = scrub_mcp(entry.mcpServers)
+        if mcp then
+          entry.mcpServers = mcp(entry.mcpServers)
+        else
+          entry.mcpServers = scrub_mcp(entry.mcpServers)
+        end
       end
     end
   end
   for _, k in ipairs(M.CLAUDE_JSON_DROP) do
     data[k] = nil
   end
-  data.mcpServers = scrub_mcp(data.mcpServers)
+  local servers
+  if mcp then
+    -- (decided one by one and cleaned there; the scrubber below would drop a variable for its name alone)
+    servers, data.mcpServers = mcp(data.mcpServers), nil
+  else
+    data.mcpServers = scrub_mcp(data.mcpServers)
+  end
+  local decided = {}
+  if mcp then
+    for key, entry in pairs(type(data.projects) == "table" and data.projects or {}) do
+      if type(entry) == "table" then
+        decided[key], entry.mcpServers = entry.mcpServers, nil
+      end
+    end
+  end
   if type(data.oauthAccount) == "table" then
     for k in pairs(data.oauthAccount) do
       local low = tostring(k):lower()
@@ -186,6 +210,12 @@ function M.claude_json(data, project_keys)
   data.projects = nil
   local out = scrub_value(data, 0)
   out.projects = projects and scrub_value(projects, 1) or nil
+  out.mcpServers = mcp and servers or out.mcpServers
+  for key, list in pairs(decided) do
+    if out.projects and out.projects[key] then
+      out.projects[key].mcpServers = list
+    end
+  end
   return out
 end
 

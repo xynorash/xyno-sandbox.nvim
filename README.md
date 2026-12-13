@@ -77,6 +77,7 @@ require("xyno_sandbox").setup({
     claude_share = {},       -- names below ~/.claude shown read-only (e.g. "settings.json", "CLAUDE.md"); allowlist view only
     symlinks = "warn",       -- "warn": list links that leave the project | "refuse": do not start while one has a readable target
   },
+  claude_config = false,     -- true: your Claude configuration inside the sandbox (see "Your Claude configuration")
 })
 ```
 
@@ -301,6 +302,18 @@ What it costs and changes, measured (Linux 7.3, x86_64):
 - it needs Linux 5.9 or newer on x86_64 or aarch64 (aarch64 is not tested).
 
 `policy = { guard_new = false }` turns it off (the supervisor still runs for the opens, see below); the end-of-run check below still moves such names away.
+
+## Your Claude configuration (`claude_config = true`, off by default; allowlist view)
+
+By default the agent sees of `~/.claude` only its login and this project's transcripts, so it does not behave like your own `claude`. With `claude_config = true` it also gets, read-only:
+
+- `CLAUDE.md`, `commands/`, `agents/`, `skills/`, `output-styles/`, `rules/`, `plugins/` and `hooks/` (and the targets of links in them, never a credential path). Inside them, secret names (the project list, also a source file called `secrets.ts`; let one through with `policy.secret_allow`) and files with a known token format are hidden. A `CLAUDE.md` with a token is left out.
+- `settings.json` as a copy without `apiKeyHelper` and the other commands that produce credentials, without `env` variables the sandbox would strip, without strings that are a token or a URL with a password, and without `enableAllProjectMcpServers`.
+- `~/.claude.json` (the private copy, as always).
+
+What would **run by itself** is left out until you approve it: every hook, `statusLine` / `fileSuggestion` command, MCP server (yours and this project's local ones) and plugin that ships hooks, MCP or language servers. The preview lists them with what they run; `e` approves one for this launch or for the project. The approval is logged and names that exact definition: change it and it is asked again, and the preview opens again when there is something new to decide. An approved MCP server gets its environment without the secret variables (the preview names the ones withheld) and without request headers: a server that needs a token does not get it. An approved hook or server runs **inside** the sandbox, with its network allowlist and hidden paths.
+
+**Folder trust is kept per project.** The agent's answer to "do you trust this folder?" (and to the project's MCP servers) is remembered in this plugin's state and put into the copy of the next run. It is never written to your real `~/.claude.json`: the agent writes the copy, and trust there would let a project's hooks run outside the sandbox.
 
 ## A file replaced on the host during the run (`policy.guard_reads`, on by default)
 

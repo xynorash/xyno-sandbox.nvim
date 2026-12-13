@@ -7,6 +7,8 @@
 --         unhide    show one hidden credential path (the real one, read-only like the rest of $HOME)
 --         writable  make one more existing path writable
 --         host      allow one more network host (name, *.suffix, optional :port) through the proxy
+--         hook, mcp, plugin   let one hook (or status line), MCP server or plugin of the user's Claude
+--                   configuration run inside the sandbox; the value names that exact definition
 -- scopes: "once"    for this launch only (the caller passes the returned exception as opts.exceptions)
 --         "project" remembered for this project; listed and revocable (:XynoSandboxApprovals)
 local plan = require("xyno_sandbox.plan")
@@ -14,7 +16,7 @@ local store = require("xyno_sandbox.store")
 local M = {}
 
 local function normalize(kind, value)
-  if kind == "env" then
+  if kind == "env" or plan.AGENT_KINDS[kind] then
     return value
   elseif kind == "host" then
     local ent = require("xyno_sandbox.net").parse_entry(value)

@@ -236,6 +236,14 @@ function M.lines(plan, ctx)
   op_section("Name guard", "names")
   op_section("Other mounts", "ephemeral")
   op_section("Agent state (~/.claude)", "claude")
+  local own = plan.claude and plan.claude.config
+  if own and #own.items > 0 then
+    add("")
+    add("Your hooks, MCP servers and plugins (they run inside the sandbox only once approved; e approves)")
+    for _, it in ipairs(own.items) do
+      add(("  %-9s %s"):format(it.approved and "approved" or "not run", it.label))
+    end
+  end
   op_section("Agent config copy", "claude_json")
   op_section("Agent transcripts", "projects")
   if plan.bridge then
@@ -370,6 +378,12 @@ function M.pick_exception(plan, project, done)
   local ex = require("xyno_sandbox.exceptions")
   local home = plan.home or vim.uv.os_homedir()
   local cands = {}
+  for _, it in ipairs(plan.claude and plan.claude.config and plan.claude.config.items or {}) do
+    if not it.approved then
+      cands[#cands + 1] =
+        { label = "run in the sandbox: " .. it.label, kind = it.kind, value = it.id, shown = it.label }
+    end
+  end
   for _, h in ipairs(plan.hidden or {}) do
     cands[#cands + 1] = { label = "show hidden path " .. short(h.path, home), kind = "unhide", value = h.path }
   end
@@ -393,10 +407,8 @@ function M.pick_exception(plan, project, done)
       if not value or value == "" then
         return done(nil)
       end
-      local what = ("%s %s"):format(
-        c.kind,
-        (c.kind == "writable" or c.kind == "unhide") and short(value, home) or value
-      )
+      local what = c.shown
+        or ("%s %s"):format(c.kind, (c.kind == "writable" or c.kind == "unhide") and short(value, home) or value)
       local choices = { "Approve for this launch only", "Approve for this project (remembered, revocable)", "Refuse" }
       select(
         choices,

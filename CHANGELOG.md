@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Your Claude configuration in the sandbox (`claude_config`, off by default)
+
+- Settings (a sanitized copy), `CLAUDE.md`, commands, agents, skills, output styles, rules and plugins read-only, secrets hidden inside them. Hooks, status line commands, MCP servers and plugins that run something start only once approved in the policy preview, by exact definition, logged (`lua/xyno_sandbox/agent_config.lua`; exception kinds `hook`, `mcp`, `plugin`).
+- The folder-trust answer of a sandbox run is kept per project for the next one (never written to the real `~/.claude.json`).
+
 ### A deep `$TMPDIR` no longer stops the agent
 
 - With a long temporary directory the proxy's unix socket path exceeded 100 bytes and every launch with a filtered network was refused ("socket path too long"). The socket directory then goes to a private, unguessable directory in `/tmp`.

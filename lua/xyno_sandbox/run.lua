@@ -79,8 +79,21 @@ function M.confirm(cmd, project, tmp_dir, cb, opts)
   local function build(once)
     return sandbox.plan(cmd, project, tmp_dir, { exceptions = once, env = env, cwd = opts.cwd, bridge = opts.bridge })
   end
-  if not M.should_confirm(project, opts) then
-    return cb(true, build(nil), {})
+  -- a hook, server or plugin that was never offered: show the policy again, so that it can be decided
+  local offered, built
+  if sandbox.config.claude_config and sandbox.config.preview ~= "never" then
+    built = build(nil)
+    local ids = {}
+    for _, it in ipairs(built.claude and built.claude.config and built.claude.config.items or {}) do
+      ids[#ids + 1] = it.kind .. " " .. it.id
+    end
+    if #ids > 0 then
+      table.sort(ids)
+      offered = seen_key(project, opts) .. "\nconfig " .. vim.fn.sha256(table.concat(ids, "\n"))
+    end
+  end
+  if not M.should_confirm(project, opts) and not (offered and M.has_ui() and not store.seen(offered)) then
+    return cb(true, built or build(nil), {})
   end
   require("xyno_sandbox.ui").show({
     project = project,
@@ -90,6 +103,9 @@ function M.confirm(cmd, project, tmp_dir, cb, opts)
     on_done = function(go, plan, once)
       if go then
         store.mark_seen(seen_key(project, opts))
+        if offered then
+          store.mark_seen(offered)
+        end
         cb(true, plan, once)
       else
         cb(false, "cancelled")
