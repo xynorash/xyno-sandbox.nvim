@@ -841,6 +841,26 @@ describe("the code that runs outside the sandbox", function()
     H.ok(uv.fs_stat(repo .. "/second"), "the second agent did not run")
   end)
 
+  it("is in a memory file that nobody can change, the owner included", function()
+    H.need_sandbox()
+    local project, tmp = H.tmpdir(), H.tmpdir()
+    local cmd, err, h = sb.wrap({ "true" }, project, tmp)
+    H.ok(cmd, err)
+    h.release()
+    local path = table.concat(cmd, "\0"):match('"(/proc/%d+/fd/%d+)"')
+    H.ok(path, "the lifeline is not run from a memory file")
+    local before = read(path)
+    H.ok(before and before:find("kill_children", 1, true))
+    local f = io.open(path, "r+b")
+    local wrote = f and f:write("os.exit(0)") and f:flush()
+    if f then
+      f:close()
+    end
+    H.not_ok(wrote, "the memory file was written")
+    H.not_ok(io.open(path, "wb"), "the memory file was truncated")
+    H.eq(before, read(path))
+  end)
+
   it("is all loaded with the plugin: no module is read from disk later", function()
     local modules = {}
     for _, f in ipairs(vim.fn.glob(H.repo .. "/lua/xyno_sandbox/*.lua", true, true)) do
