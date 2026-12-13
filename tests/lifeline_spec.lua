@@ -451,6 +451,65 @@ describe("the lifeline changes nothing the launcher can see", function()
     H.eq(42, code)
   end)
 
+  --- A launch whose agent is up; returns the job, the pid of the lifeline's holder and on_exit's result.
+  local function launch_up()
+    H.need_sandbox()
+    local project, tmp = H.tmpdir(), H.tmpdir()
+    local n = unique()
+    local wrapped, err, h = sb.wrap({ "sleep", n }, project, tmp)
+    H.ok(wrapped, err)
+    local L = { marker = "sleep " .. n .. " ", handle = h }
+    -- no pipes: on_exit comes when the job's process ends, not when the last writer closed stdout
+    L.job = vim.system(wrapped, { cwd = project, stdout = false, stderr = false }, function(r)
+      L.result = r
+    end)
+    H.ok(
+      vim.wait(20000, function()
+        return agent_up(n)
+      end, 5),
+      "the sandbox did not come up"
+    )
+    for _, p in ipairs(H.procs(L.marker)) do
+      if p[2]:find("lifeline.lua", 1, true) and ppid_of(p[1]) == L.job.pid then
+        L.holder = p[1]
+      end
+    end
+    H.ok(L.holder, "no holder below the job")
+    return L
+  end
+
+  it("the holder has a session of its own: a signal to the job's process group does not reach it", function()
+    local L = launch_up()
+    local function session(pid)
+      local rest = read("/proc/" .. pid .. "/stat"):match("^.*%) (.*)$")
+      return vim.split(rest, " ")[4]
+    end
+    H.eq(tostring(L.holder), session(L.holder))
+    H.ok(session(L.job.pid) ~= session(L.holder), "the holder is in the job's session")
+    L.job:kill(9)
+    H.eq(nil, survivors(L.marker))
+    L.handle.release()
+  end)
+
+  it("a signalled job does not end before the sandbox does", function()
+    local L = launch_up()
+    -- the teardown is held up: a job that ended now would be reported as over with its sandbox alive
+    uv.kill(L.holder, "sigstop")
+    L.job:kill(15)
+    vim.wait(700, function()
+      return L.result ~= nil
+    end, 10)
+    local early = L.result
+    uv.kill(L.holder, "sigcont")
+    vim.wait(GONE_MS, function()
+      return L.result ~= nil
+    end, 5)
+    H.eq(nil, early, "the job ended while its sandbox was still there")
+    H.eq(15, L.result and L.result.signal)
+    H.eq(nil, survivors(L.marker))
+    L.handle.release()
+  end)
+
   it("a signal to the job ends it with that signal, and only after the sandbox is gone", function()
     H.need_sandbox()
     for _, sig in ipairs({ 1, 2, 15 }) do
