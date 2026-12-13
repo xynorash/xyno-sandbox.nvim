@@ -40,6 +40,9 @@ One line per test, then `RESULT passed=N failed=N skipped=N xfailed=N`. The exit
 - `tables_spec.lua` (with `tables_expected.lua`, a written-out copy of every policy table): every entry of every hidden / read-only / masked / refused list is effective in a real run.
 - `claude_spec.lua`, `homes_spec.lua`, `tokens_spec.lua`, `writable_spec.lua`, `sections_spec.lua`: `~/.claude`, other homes, secrets without a telling name, writable approvals, one check per preview section.
 
+- `bridge_spec.lua`: the IDE bridge (one forwarded port, one lock file) and the read view, compared with what a real sandbox can read.
+- `fsguard_spec.lua` (with `guard/conformance.py`, `guard/adversary.py`): no new protected name during the run; the supervisor against the kernel, call by call, and against a thread that rewrites the path mid-call.
+
 Specs that need a working user namespace call `H.need_sandbox()` and `SKIP` with the reason where none exists.
 
 ## Known limits: `xfail`, not `skip`

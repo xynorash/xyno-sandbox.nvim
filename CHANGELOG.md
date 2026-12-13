@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### A new `.git` (or `.envrc`, `.cargo`, ...) cannot be made during the run
+
+- `lua/xyno_sandbox/fsguard.lua`, `policy.guard_new` (default true): a seccomp filter hands every naming system call to a supervisor outside, which performs it itself, in the sandbox's mount namespace, from a private copy of the arguments, and refuses the protected names inside the project. Nothing is ever "continued", so rewriting the path mid-call changes nothing (specced with a second thread doing exactly that). The former expected failure ("a .git the agent creates itself in a NEW deep directory") is a passing spec.
+- Entering the mount namespace is required, not cosmetic: a `rename` performed from outside it does not see the sandbox's mount points, and moved the memory mask and git write mode's mounts away (found by the existing specs).
+- README, "New names during the run": how it is checked, what it costs, and the one difference from the kernel found (`EINTR` for a handler without `SA_RESTART`).
+- The specs of the end-of-run check run with `guard_new = false`: with it on, the names they plant are refused during the run.
+
 ### A job stopped during start-up ends by its signal
 
 - The job is now a small perl process (`init.FRONT_PERL`) with the lifeline below it. It closes the case the lifeline could not: Neovim acting on HUP, INT, QUIT or TERM before the first line of any script, which ended the job with status 1 (described below). perl has default actions until it blocks the four signals, reads them only inside `sigsuspend`, passes a stop on as TERM, waits for the sandbox to be gone and ends by the signal it got. Run with `-t -X`, so `PERL5LIB`, `PERL5OPT` and `PERLLIB` load nothing outside the sandbox (specced); the agent still gets them.

@@ -133,6 +133,10 @@ policy                  table, default {}
       secret_files more file name globs to hide in the project
       secret_allow file names or project-relative paths never hidden
       symlinks     "warn" (list links out of the project) | "refuse"
+      guard_new    true (default): no new .git, .envrc, .cargo ... anywhere in
+                   the project during the run (every naming system call is
+                   performed by a supervisor outside, seccomp; Linux 5.9+,
+                   x86_64 or aarch64). README "New names during the run"
       content_scan true (default): scan project files for known token formats
                    (cloud/forge tokens, private keys) and hide files that have one
       tree_secrets true (default): hide secret names (.ssh, .npmrc, credentials,
@@ -329,8 +333,9 @@ hostname allowlist.
     What is ABSENT in a subdirectory: the shallowest ones (at most 360 mounts)
     get .cargo/.claude/.vscode/.git (directories) and
     .envrc/.mcp.json/.nvim.lua/.mise.toml/.exrc (files) masked, so they cannot
-    be created. Anywhere else the agent can create them during the run; when
-    the run ends every NEW protected name in the tree is copied into the
+    be created. Anywhere else the supervisor of policy.guard_new refuses them
+    during the run. With guard_new = false the agent can create them; then, as
+    a second line, when the run ends every NEW protected name in the tree is copied into the
     quarantine (stdpath("state")/xyno-sandbox/quarantine), removed from the
     project and the project is marked: the next launch is refused until
     |:XynoSandboxReview| `clear`. Nothing is swept after kill -9 of Neovim.

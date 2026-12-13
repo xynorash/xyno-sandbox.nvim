@@ -222,6 +222,12 @@ function M.lines(plan, ctx)
       )
     end
   end
+  if plan.guard_new then
+    add("")
+    add("New names that act outside the sandbox (.git, .envrc, .cargo ...) cannot be created anywhere in the project")
+    add("  during the run: every system call that names a file is performed by a supervisor outside (seccomp).")
+  end
+  op_section("Name guard", "names")
   op_section("Other mounts", "ephemeral")
   op_section("Agent state (~/.claude)", "claude")
   op_section("Agent config copy", "claude_json")

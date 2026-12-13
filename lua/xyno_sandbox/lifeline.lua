@@ -1,6 +1,8 @@
 -- Runs OUTSIDE the sandbox, as the job the launcher starts:
 --   env -i <passed env> [perl FRONT --] nvim -u NONE -i NONE --headless --cmd <run this script>
---     -l /dev/null OWNER_PID OWNER_START FRONT_PID -- bwrap ...
+--     -l /dev/null OWNER_PID OWNER_START FRONT_PID GUARD -- bwrap ...
+-- GUARD: "-", or what the supervisor of the project's names guards (fsguard.lua; its code is put in
+-- front of this script, as XYNO_FSGUARD).
 -- The script is run before anything else of Neovim's start-up (--cmd), from the copy the owning
 -- Neovim holds in a sealed memory file: what is on disk now (which an agent may have rewritten) is
 -- never run here.
@@ -62,6 +64,7 @@ ffi.cdef([[
   int execvpe(const char *file, const char *const argv[], const char *const envp[]);
   int dup2(int fd, int to);
   int fcntl(int fd, int cmd, ...);
+  int socketpair(int domain, int type, int protocol, int fd[2]);
   void _exit(int status);
 ]])
 local C = ffi.C
@@ -310,16 +313,40 @@ end
 
 --- A descriptor number a shell can name in a redirection (3 to 9) that the command after the exec
 --- does not already have (libuv's own are close-on-exec: the exec frees them).
-local function free_fd(but)
+local function free_fd(...)
   for n = 3, 9 do
     local flags = C.fcntl(n, F_GETFD)
-    if n ~= but and (flags < 0 or bit.band(flags, FD_CLOEXEC) ~= 0) then
+    if not vim.tbl_contains({ ... }, n) and (flags < 0 or bit.band(flags, FD_CLOEXEC) ~= 0) then
       return n
     end
   end
 end
 
-local function holder(lifeline, watched, cmd, envp)
+--- Start the supervisor of the project's names. Returns the end of its socket that goes into the
+--- sandbox (close-on-exec), or nil.
+local function start_guard(cfg)
+  local pair = ffi.new("int[2]")
+  if C.socketpair(1, 1 + O_CLOEXEC, 0, pair) ~= 0 then -- AF_UNIX, SOCK_STREAM
+    return nil
+  end
+  local pid = C.fork()
+  if pid == 0 then
+    C.close(pair[0])
+    local ok, code = pcall(XYNO_FSGUARD.serve, pair[1], cfg)
+    if not ok then
+      say("the guard of the project's names: " .. tostring(code))
+    end
+    C._exit(ok and code or NOT_STARTED)
+  end
+  C.close(pair[1])
+  if pid < 0 then
+    C.close(pair[0])
+    return nil
+  end
+  return pair[0]
+end
+
+local function holder(lifeline, watched, cmd, envp, guard_cfg)
   local function gone()
     for _, w in ipairs(watched) do
       if not alive(w.pid, w.start) then
@@ -351,6 +378,16 @@ local function holder(lifeline, watched, cmd, envp)
     return NOT_STARTED
   end
   local numbers = { ["@xyno-gate-fd@"] = tostring(gate_fd), ["@xyno-filter-fd@"] = tostring(filter[0]) }
+  local guard_end, guard_fd
+  if guard_cfg then
+    guard_end = start_guard(guard_cfg)
+    guard_fd = guard_end and free_fd(filter[0], gate_fd, guard_end)
+    if not guard_fd then
+      say("the guard of the project's names could not be started, nothing was started")
+      return NOT_STARTED
+    end
+    numbers["@xyno-guard-fd@"] = tostring(guard_fd)
+  end
   local argv = ffi.new("const char *[?]", #cmd + 1)
   local words = {} -- (keeps the strings argv points at alive)
   for i, a in ipairs(cmd) do
@@ -369,12 +406,19 @@ local function holder(lifeline, watched, cmd, envp)
     end
     C.fcntl(gate_fd, F_SETFD, ffi.new("int", 0))
     C.fcntl(filter[0], F_SETFD, ffi.new("int", 0))
+    if guard_end then
+      C.dup2(guard_end, guard_fd)
+      C.fcntl(guard_fd, F_SETFD, ffi.new("int", 0))
+    end
     C.execvpe(argv[0], argv, envp)
     say("cannot run " .. words[1])
     C._exit(127)
   end
   C.close(gate[1])
   C.close(filter[0])
+  if guard_end then
+    C.close(guard_end)
+  end
   list[#list + 1] = pidfd(child)
   local fds, count = poll_set(list)
   local status = ffi.new("int[1]")
@@ -404,9 +448,13 @@ local function front()
   -- the environment this process was given, before Neovim added to its own copy of it
   local env = vim.split(slurp("/proc/self/environ") or "", "\0", { plain = true, trimempty = true })
   local owner_pid, owner_start = tonumber(arg[1]), arg[2]
-  local cmd = vim.list_slice(arg, 5)
-  if not owner_pid or not owner_start or not arg[3] or arg[4] ~= "--" or #cmd == 0 then
-    say("usage: lifeline.lua OWNER_PID OWNER_START FRONT_PID -- COMMAND...")
+  local cmd = vim.list_slice(arg, 6)
+  local guard_cfg
+  if arg[4] and arg[4] ~= "-" then
+    guard_cfg = vim.json.decode(arg[4])
+  end
+  if not owner_pid or not owner_start or not arg[3] or arg[5] ~= "--" or #cmd == 0 then
+    say("usage: lifeline.lua OWNER_PID OWNER_START FRONT_PID GUARD -- COMMAND...")
     return NOT_STARTED
   end
   -- the job front, our parent (nil: this script is the job itself); the launcher is the job's parent
@@ -479,7 +527,7 @@ local function front()
       if job then
         watched[#watched + 1] = { pid = job, start = job_start }
       end
-      return holder(ends[0], watched, cmd, envp)
+      return holder(ends[0], watched, cmd, envp, guard_cfg)
     end)
     if not ok then
       say(tostring(code))

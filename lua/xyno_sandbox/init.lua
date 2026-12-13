@@ -126,6 +126,9 @@ end
 ---                                        private keys) and hide the files that contain one (false: do not)
 ---   tree_secrets = true                  hide secret NAMES (.ssh, .npmrc, credentials, secrets/ ...) inside the trees shown
 ---                                        whole from $HOME (a $PATH entry's parent, toolchains); false: do not
+---   guard_new   = true                   refuse, during the run, to create .git, .envrc, .cargo ... anywhere in the
+---                                        project (fsguard.lua: every naming system call goes through a supervisor);
+---                                        false: only the end-of-run check moves them away
 ---   symlinks    = "warn"                 "warn" (list them in the preview) | "refuse" (do not start when a
 ---                                        symlink leaves the project and its target is readable)
 --- }
@@ -194,6 +197,7 @@ function M.validate_opts(opts)
         symlinks = true,
         content_scan = true,
         tree_secrets = true,
+        guard_new = true,
       }
       for _, k in ipairs(POLICY_LISTS) do
         pknown[k] = true
@@ -260,6 +264,9 @@ function M.validate_opts(opts)
       end
       if p.content_scan ~= nil and type(p.content_scan) ~= "boolean" then
         errs[#errs + 1] = "policy.content_scan must be a boolean"
+      end
+      if p.guard_new ~= nil and type(p.guard_new) ~= "boolean" then
+        errs[#errs + 1] = "policy.guard_new must be a boolean"
       end
       if p.symlinks ~= nil and p.symlinks ~= "warn" and p.symlinks ~= "refuse" then
         errs[#errs + 1] = 'policy.symlinks must be "warn" or "refuse"'
@@ -436,6 +443,8 @@ local function aux_paths()
     claude_json = vim.fn.tempname() .. ".claude.json",
     net_dir = vim.fn.tempname() .. ".net",
     git_dir = vim.fn.tempname() .. ".git",
+    -- without this machine's system call table there is nothing to supervise
+    guard_dir = require("xyno_sandbox.fsguard").supported and (vim.fn.tempname() .. ".guard") or nil,
   }
 end
 
@@ -510,14 +519,20 @@ end
 -- OUTSIDE the sandbox, and the file it comes from may be in a project an agent can write (the plugin's
 -- own checkout): it is read once, when the plugin is loaded, and what runs is that text, from a memory
 -- file of this Neovim that nothing can change.
-local LIFELINE_SOURCE = (function()
+local function source(name)
   local dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h")
-  local f = io.open(dir .. "/lifeline.lua", "rb")
+  local f = io.open(dir .. "/" .. name, "rb")
   local text = f and f:read("*a")
   if f then
     f:close()
   end
   return text
+end
+local GUARD_SOURCE = source("fsguard.lua") -- (also what is copied into a sandbox)
+local LIFELINE_SOURCE = (function()
+  local text = source("lifeline.lua")
+  -- the supervisor's code travels with the lifeline's, in the same sealed memory file
+  return text and GUARD_SOURCE and ("XYNO_FSGUARD = (function() " .. GUARD_SOURCE .. "\nend)()\n" .. text)
 end)()
 
 local lifeline_file -- /proc/<this Neovim>/fd/<n>
@@ -655,7 +670,9 @@ function M.argv(plan)
   local keep = M.front_perl and { M.front_perl, "-t", "-X", "-e", M.FRONT_PERL, "--" } or {}
   vim.list_extend(keep, { vim.v.progpath, "-u", "NONE", "-i", "NONE", "--headless" })
   vim.list_extend(keep, { "--cmd", "lua " .. LOADER:format(assert(lifeline_path())) })
-  vim.list_extend(keep, { "-l", "/dev/null", pid, start, "@xyno-front-pid@", "--" })
+  local guard_new = plan.guard_new and vim.json.encode({ project = plan.project, names = plan_mod.GUARDED_NAMES })
+    or "-"
+  vim.list_extend(keep, { "-l", "/dev/null", pid, start, "@xyno-front-pid@", guard_new, "--" })
   for i, v in ipairs(keep) do
     table.insert(a, at + i - 1, v)
   end
@@ -923,6 +940,7 @@ function M.reap_orphans()
           name:match("%.claude%.json$")
           or name:match("%.net$")
           or name:match("%.git$")
+          or name:match("%.guard$")
           or (name:match("%.empty$") and st.size == 0)
         )
       then
@@ -1039,6 +1057,13 @@ local function prepare(plan)
       out:close()
       vim.uv.fs_chmod(g.copy, tonumber("600", 8))
     end
+  end
+  if plan.guard_new then
+    vim.fn.mkdir(plan.guard_new.dir, "p", tonumber("700", 8))
+    temp[#temp + 1] = plan.guard_new.dir
+    local out = assert(io.open(plan.guard_new.script, "wb"))
+    out:write(GUARD_SOURCE)
+    out:close()
   end
   for _, g in ipairs(plan.needs.git_pins or {}) do
     local out = assert(io.open(g.copy, "wb"))
@@ -1454,7 +1479,7 @@ end
 
 -- Everything that runs in this Neovim is loaded now: a module read later, after an agent has run,
 -- could come from a checkout that agent rewrote.
-for _, name in ipairs({ "exceptions", "net", "run", "sanitize", "scan", "ui" }) do
+for _, name in ipairs({ "exceptions", "fsguard", "net", "run", "sanitize", "scan", "ui" }) do
   require("xyno_sandbox." .. name)
 end
 

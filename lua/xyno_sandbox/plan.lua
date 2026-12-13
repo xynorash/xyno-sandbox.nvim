@@ -173,6 +173,9 @@ M.WATCH_EXTRA = { ".npmrc", ".yarnrc", ".yarnrc.yml" }
 -- and again when the run ends; a new one is moved into a quarantine and the project is marked (xyno_sandbox.guard).
 M.WATCH_NAMES = vim.list_extend(vim.list_extend({ ".git" }, M.MEMBER_READONLY), M.WATCH_EXTRA)
 M.WATCH_DIRS_MAX = 400
+-- The names the supervisor refuses to create in the project during a run (fsguard.lua): what the
+-- end-of-run check would move away.
+M.GUARDED_NAMES = M.WATCH_NAMES
 -- Files the agent edits for a reason and that run on your machine later (a build, a test run, CI). Never
 -- locked; the preview lists the ones that exist and the end-of-run report summarises what changed in them
 -- (xyno_sandbox.guard). Every file directly in a .github/workflows directory counts too.
@@ -1951,6 +1954,11 @@ function M.build(input)
     end
   end
 
+  -- new protected names are refused during the run (fsguard.lua)
+  if policy.guard_new ~= false and not at_home and aux.guard_dir then
+    plan.guard_new = { dir = aux.guard_dir, script = aux.guard_dir .. "/fsguard.lua", nvim = input.nvim or "nvim" }
+  end
+
   -- the agent command
   local cmd = copy_list(input.cmd or {})
   local skip = {}
@@ -2328,9 +2336,10 @@ function M.build(input)
         end
       end
     end
-    if plan.net and plan.net.nvim and plan.net.nvim:sub(1, 1) == "/" then
-      allow_other(plan.net.nvim, "the network relay's nvim")
-      local real = probes.realpath and probes.realpath(plan.net.nvim)
+    local helper = plan.net and plan.net.nvim or plan.guard_new and plan.guard_new.nvim
+    if helper and helper:sub(1, 1) == "/" then
+      allow_other(helper, "the network relay's nvim")
+      local real = probes.realpath and probes.realpath(helper)
       if real then
         allow_other(real, "the network relay's nvim")
         local bin = dirname(real)
@@ -3450,6 +3459,15 @@ function M.ops(plan)
     add("ide", "this editor's lock file (its port and token), read-only", "--ro-bind", br.lock, br.lock)
     add("ide", "nothing can be added next to it", "--remount-ro", dir)
   end
+  if plan.guard_new then
+    add(
+      "names",
+      "the program that hands the naming calls to the supervisor outside",
+      "--ro-bind",
+      plan.guard_new.dir,
+      plan.guard_new.dir
+    )
+  end
   if plan.net then
     local n = plan.net
     -- the only way out: the proxy's socket directory (read-only), reached through the relay on the
@@ -3501,6 +3519,12 @@ function M.argv(plan, gated)
   if plan.net then
     local n = plan.net
     vim.list_extend(a, { "sh", "-c", M.NET_SCRIPT, "xyno-net", n.nvim, n.dir, tostring(n.port) })
+  end
+  -- last before the agent: what it starts is supervised, the gate and the relay are not
+  local g = gated and plan.guard_new
+  if g then
+    vim.list_extend(a, { g.nvim, "-u", "NONE", "-i", "NONE", "--headless", "-l", g.script })
+    vim.list_extend(a, { "xyno-install", "@xyno-guard-fd@", "--" })
   end
   return vim.list_extend(a, cmd)
 end
