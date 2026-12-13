@@ -556,19 +556,22 @@ describe("the lifeline changes nothing the launcher can see", function()
       exec sleep %s]]):format(n, n)
     local wrapped, err, h = sb.wrap({ "sh", "-c", script }, project, tmp)
     H.ok(wrapped, err)
-    local sh = vim.system({ "sh", "-c", '"$@" & wait', "xyno-leak-parent", unpack(wrapped) }, { cwd = project })
+    -- the launcher first lists what a plain child of its own gets (a CI runner leaves descriptors open)
+    local launcher = [[ls /proc/self/fd | tr '\n' ' ' > plain; "$@" & wait]]
+    local sh = vim.system({ "sh", "-c", launcher, "xyno-leak-parent", unpack(wrapped) }, { cwd = project })
     H.ok(
       vim.wait(20000, function()
         return uv.fs_stat(project .. "/ready") ~= nil
       end, 10),
       "the agent did not come up"
     )
-    local fds, seen = read(project .. "/fds"), read(project .. "/seen")
+    local fds, seen, plain = read(project .. "/fds"), read(project .. "/seen"), read(project .. "/plain")
     sh:kill(9)
     local why = survivors(n)
     h.release()
     H.eq(nil, why, "the agent kept its sandbox alive")
-    H.eq("0 1 2 3 ", fds, "only stdio (and the fd `ls` lists the directory with) reaches the agent")
+    H.match(plain, "^0 1 ", false)
+    H.eq(plain, fds, "the agent gets the descriptors of any child of its launcher, none of the lifeline")
     H.no_match(seen, "lifeline.lua", true, "the lifeline is visible inside the sandbox")
   end)
 end)
