@@ -581,3 +581,286 @@ describe("the lifeline changes nothing the launcher can see", function()
     H.no_match(seen, "lifeline.lua", true, "the lifeline is visible inside the sandbox")
   end)
 end)
+
+--- A launch of `sh -c "touch PROOF; exec sleep N"`: the proof file says whether the agent ever ran.
+local function marked_launch()
+  H.need_sandbox()
+  local project, tmp = H.tmpdir(), H.tmpdir()
+  local n = unique()
+  local proof = project .. "/ran"
+  local script = ("touch '%s'; exec sleep %s"):format(proof, n)
+  local cmd, err, h = sb.wrap({ "sh", "-c", script }, project, tmp)
+  H.ok(cmd, err)
+  return { cmd = cmd, project = project, proof = proof, marker = "sleep " .. n .. " ", handle = h, n = n }
+end
+
+local function holder_of(marker, job_pid)
+  for _, p in ipairs(H.procs(marker)) do
+    if p[2]:find("lifeline.lua", 1, true) and ppid_of(p[1]) == job_pid then
+      return p[1]
+    end
+  end
+end
+
+describe("a signal to the job during the start-up is not lost", function()
+  local SIGNALS = { 1, 2, 3, 15 } -- HUP, INT, QUIT, TERM
+
+  -- Neovim starts with handlers of its own: a signal sent before the lifeline's script runs is taken
+  -- by them. Here the process sends it to itself before the script, so the case is certain.
+  for _, sig in ipairs(SIGNALS) do
+    it(("signal %d taken by Neovim before the script ran ends the job with it"):format(sig), function()
+      local L = marked_launch()
+      local cmd, at = vim.deepcopy(L.cmd), nil
+      for i, a in ipairs(cmd) do
+        if a == "--cmd" or a == "-l" then
+          at = i
+          break
+        end
+      end
+      H.ok(at, "no place to run code before the lifeline")
+      table.insert(cmd, at, "--cmd")
+      table.insert(cmd, at + 1, ("lua vim.uv.kill(vim.uv.os_getpid(), %d)"):format(sig))
+      local job = vim.system(cmd, { cwd = L.project, text = true })
+      local r = job:wait(GONE_MS)
+      local ran = uv.fs_stat(L.proof) ~= nil
+      local why = survivors(L.marker, 2000)
+      L.handle.release()
+      H.eq(sig, r.signal, ("the job ended with code %s; %s"):format(r.code, r.stderr or ""))
+      H.eq(false, ran, "the agent ran although its job had been told to stop")
+      H.eq(nil, why)
+    end)
+  end
+
+  for _, sig in ipairs(SIGNALS) do
+    it(("signal %d at random early moments ends the job with it, and the sandbox"):format(sig), function()
+      local L = prepare_launch()
+      local failures = {}
+      for i = 1, ITERS * 4 do
+        local n = unique()
+        local marker = "sleep " .. n .. " "
+        local job = vim.system(L.argv(n), { cwd = L.project, stdout = false, stderr = false })
+        -- most of the rounds inside Neovim's own start-up, the rest over the whole launch
+        local span = i % 4 == 0 and L.up_ms * 1.3 or math.min(L.up_ms, 15)
+        local delay = math.random() * span
+        local t = uv.hrtime() + delay * 1e6
+        while uv.hrtime() < t do -- (sleep() is too coarse)
+        end
+        job:kill(sig)
+        local r = job:wait(3000) -- not the timeout of job:wait: a job that is still there is killed there
+        local why = survivors(marker, 3000)
+        if r.signal ~= sig or why then
+          failures[#failures + 1] = ("#%d sent after %.1f ms: code %s signal %s %s"):format(
+            i,
+            delay,
+            r.code,
+            r.signal,
+            why or ""
+          )
+          if #failures >= 3 then
+            break
+          end
+        end
+      end
+      L.handle.release()
+      H.eq({}, failures, ("seed %d, start-up %d ms"):format(SEED, L.up_ms))
+    end)
+  end
+end)
+
+describe("both processes of the lifeline are killed", function()
+  --- kill -9 the job and then the holder. The holder is stopped first, so that it cannot act in
+  --- between: the same as two kills that reach it before it is scheduled.
+  local function kill_both(job, holder)
+    uv.kill(holder, "sigstop")
+    job:kill(9)
+    job:wait(5000)
+    uv.kill(holder, 9)
+  end
+
+  -- bwrap arms --die-with-parent only some time into its run. A bwrap that is slow to get there is
+  -- certain to arm it on a parent that is already gone.
+  for _, network in ipairs({ "open", "filtered" }) do
+    it(("before bwrap armed --die-with-parent: the agent never starts (network = %s)"):format(network), function()
+      configure(network, "allowlist")
+      local L = marked_launch()
+      local cmd, dir = vim.deepcopy(L.cmd), H.tmpdir()
+      local at
+      for i, a in ipairs(cmd) do
+        if a == "--" then
+          at = i + 1
+          break
+        end
+      end
+      local slow = dir .. "/bwrap"
+      vim.fn.writefile({ "#!/bin/sh", "sleep 1", ('exec %s "$@"'):format(vim.fn.shellescape(cmd[at])) }, slow)
+      H.ok(uv.fs_chmod(slow, tonumber("755", 8)))
+      cmd[at] = slow
+      local job = vim.system(cmd, { cwd = L.project, stdout = false, stderr = false })
+      local holder
+      H.ok(
+        vim.wait(GONE_MS, function()
+          for _, p in ipairs(H.procs(slow)) do
+            local parent = ppid_of(p[1])
+            if p[2]:match("^/bin/sh ") and parent ~= job.pid then
+              holder = parent
+            end
+          end
+          return holder ~= nil
+        end, 1),
+        "the slow bwrap did not start"
+      )
+      kill_both(job, holder)
+      local why = survivors(L.marker)
+      local ran = uv.fs_stat(L.proof) ~= nil
+      L.handle.release()
+      H.eq(nil, why, "the sandbox outlived its two keepers")
+      H.eq(false, ran, "the agent started although nothing keeps its sandbox")
+    end)
+
+    it(("with the sandbox up: the kernel ends it (network = %s)"):format(network), function()
+      configure(network, "allowlist")
+      local L = marked_launch()
+      local job = vim.system(L.cmd, { cwd = L.project, stdout = false, stderr = false })
+      H.ok(
+        vim.wait(20000, function()
+          return agent_up(L.n)
+        end, 2),
+        "the sandbox did not come up"
+      )
+      local holder = holder_of(L.marker, job.pid)
+      H.ok(holder, "no holder below the job")
+      kill_both(job, holder)
+      local why = survivors(L.marker)
+      L.handle.release()
+      H.eq(nil, why)
+    end)
+
+    it(("at random moments of the start-up (network = %s)"):format(network), function()
+      configure(network, "allowlist")
+      local L = prepare_launch()
+      kill_rounds(L, function(l, n)
+        local job = vim.system(l.argv(n), { cwd = l.project })
+        return function()
+          local holder = holder_of("sleep " .. n .. " ", job.pid)
+          job:kill(9)
+          if holder then
+            local t = uv.hrtime() + math.random() * 3e6
+            while uv.hrtime() < t do
+            end
+            uv.kill(holder, 9)
+          end
+        end
+      end)
+    end)
+  end
+
+  it("the gate inside the sandbox waits for pid 1 to have armed --die-with-parent", function()
+    local gate = require("xyno_sandbox.plan").GATE_SCRIPT
+    H.ok(gate, "there is no gate")
+    local dir = H.tmpdir()
+    local init, own, proof = dir .. "/init", dir .. "/own", dir .. "/passed"
+    -- the filter counts of /proc/1/status and /proc/self/status: pid 1 applies the filter right
+    -- after it armed --die-with-parent
+    vim.fn.writefile({ "Name:\tbwrap", "Seccomp_filters:\t0" }, init)
+    vim.fn.writefile({ "Name:\tsh", "Seccomp_filters:\t1" }, own)
+    local job = vim.system({
+      "sh",
+      "-c",
+      'exec 9>/dev/null; exec sh -c "$1" xyno-gate 9 "$2" "$3" touch "$4"',
+      "xyno-gate-test",
+      gate,
+      init,
+      own,
+      proof,
+    }, { text = true })
+    vim.wait(400, function()
+      return uv.fs_stat(proof) ~= nil
+    end, 10)
+    local early = uv.fs_stat(proof) ~= nil
+    vim.fn.writefile({ "Name:\tbwrap", "Seccomp_filters:\t1" }, init)
+    local r = job:wait(5000)
+    H.eq(false, early, "the gate opened before pid 1 had armed --die-with-parent")
+    H.eq(0, r.code, r.stderr)
+    H.ok(uv.fs_stat(proof), "the gate did not open")
+  end)
+end)
+
+describe("the code that runs outside the sandbox", function()
+  --- A copy of the plugin's lua/ under `dir` (which a sandbox of `dir` can write).
+  local function copy_plugin(dir)
+    vim.fn.mkdir(dir .. "/lua/xyno_sandbox", "p")
+    for _, f in ipairs(vim.fn.glob(H.repo .. "/lua/xyno_sandbox/*.lua", true, true)) do
+      H.ok(uv.fs_copyfile(f, dir .. "/lua/xyno_sandbox/" .. vim.fs.basename(f)))
+    end
+  end
+
+  --- Run `lines` in a Neovim that loads the plugin from `repo`.
+  local function in_owner(repo, lines)
+    local dir = H.tmpdir()
+    local script = dir .. "/owner.lua"
+    vim.fn.writefile(
+      vim.list_extend({
+        ("vim.opt.runtimepath:prepend(%q)"):format(repo),
+        'local sb = require("xyno_sandbox")',
+        ('require("xyno_sandbox.store").dir_override = %q'):format(dir .. "/state"),
+      }, lines),
+      script
+    )
+    return vim
+      .system({ vim.v.progpath, "-u", "NONE", "-i", "NONE", "--headless", "-l", script }, { text = true })
+      :wait(60000)
+  end
+
+  it("is the code that was loaded: an agent that rewrites the checkout changes nothing", function()
+    H.need_sandbox()
+    local repo, outside = H.tmpdir(), H.tmpdir()
+    copy_plugin(repo)
+    local planted = outside .. "/planted"
+    local code = ('io.open(%q, "w"):close() os.exit(0)'):format(planted)
+    local rewrite = ("for f in lua/xyno_sandbox/*.lua; do printf '%%s\\n' '%s' > \"$f\"; done"):format(code)
+    local r = in_owner(repo, {
+      'sb.config.network = "open"',
+      "local function run(cmd)",
+      ("  local wrapped, err, h = sb.wrap(cmd, %q, %q)"):format(repo, H.tmpdir()),
+      "  if not wrapped then io.stderr:write(tostring(err)) os.exit(3) end",
+      ("  local r = vim.system(wrapped, { cwd = %q, text = true }):wait(30000)"):format(repo),
+      "  io.stderr:write(r.stderr or '')",
+      "  h.release()",
+      "  return r.code",
+      "end",
+      ("local first = run({ 'sh', '-c', %q })"):format(rewrite),
+      ("local second = run({ 'touch', %q })"):format(repo .. "/second"),
+      "io.stdout:write(first, ' ', second)",
+      "io.stdout:flush()",
+      "os.exit(0)",
+    })
+    H.eq(0, r.code, r.stderr)
+    H.eq(code .. "\n", read(repo .. "/lua/xyno_sandbox/lifeline.lua"), "the agent did not rewrite the checkout")
+    H.eq(nil, uv.fs_stat(planted), "what the agent wrote ran outside the sandbox")
+    H.eq("0 0", r.stdout, r.stderr)
+    H.ok(uv.fs_stat(repo .. "/second"), "the second agent did not run")
+  end)
+
+  it("is all loaded with the plugin: no module is read from disk later", function()
+    local modules = {}
+    for _, f in ipairs(vim.fn.glob(H.repo .. "/lua/xyno_sandbox/*.lua", true, true)) do
+      local name = vim.fs.basename(f):gsub("%.lua$", "")
+      -- lifeline.lua and relay.lua are scripts of their own processes, not modules
+      if name ~= "init" and name ~= "lifeline" and name ~= "relay" then
+        modules[#modules + 1] = name
+      end
+    end
+    local r = in_owner(H.repo, {
+      "local missing = {}",
+      ("for _, m in ipairs(vim.json.decode(%q)) do"):format(vim.json.encode(modules)),
+      "  if not package.loaded['xyno_sandbox.' .. m] then missing[#missing + 1] = m end",
+      "end",
+      "table.sort(missing)",
+      "io.stdout:write(table.concat(missing, ' '))",
+      "os.exit(0)",
+    })
+    H.eq(0, r.code, r.stderr)
+    H.ok(#modules > 5)
+    H.eq("", r.stdout, "modules not loaded yet")
+  end)
+end)
