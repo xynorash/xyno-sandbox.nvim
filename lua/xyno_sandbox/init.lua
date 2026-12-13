@@ -709,17 +709,18 @@ function M.argv(plan)
   local keep = M.front_perl and { M.front_perl, "-t", "-X", "-e", M.FRONT_PERL, "--" } or {}
   vim.list_extend(keep, { vim.v.progpath, "-u", "NONE", "-i", "NONE", "--headless" })
   vim.list_extend(keep, { "--cmd", "lua " .. LOADER:format(assert(lifeline_path())) })
-  -- what the supervisor guards, in a memory file nothing can change (too long for an argument)
+  -- what the supervisor guards. The rules by path can be long (too long for an argument): they are in a
+  -- memory file nothing can change.
   local guard = "-"
   local s = plan.supervisor
   if s then
-    guard = assert(sealed(vim.json.encode({
+    guard = vim.json.encode({
       project = plan.project,
       names = s.names and plan_mod.GUARDED_NAMES or nil,
-      rules = s.rules,
+      rules_file = s.rules and assert(sealed(vim.json.encode(s.rules))) or nil,
       empty_file = s.empty_file,
       empty_dir = s.empty_dir,
-    })))
+    })
   end
   vim.list_extend(keep, { "-l", "/dev/null", pid, start, "@xyno-front-pid@", guard, "--" })
   for i, v in ipairs(keep) do
