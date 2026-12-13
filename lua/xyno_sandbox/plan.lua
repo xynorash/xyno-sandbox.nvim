@@ -3206,7 +3206,8 @@ done
 exec "$@"]]
 
 -- The first thing that runs inside a sandbox the lifeline keeps: nothing of the agent starts before
--- the sandbox ends by itself when its two keepers are gone.
+-- the sandbox ends by itself when its two keepers are gone. It is /bin/sh, not the first `sh` of $PATH:
+-- that could be a file an earlier run left in a writable directory, and would not keep the gate.
 --   $1 the descriptor of a pipe only the lifeline's holder reads, $2 pid 1's status, $3 our own.
 -- pid 1 applies the sandbox's seccomp program (one that allows everything) right after it armed
 -- --die-with-parent, so its filter count reaching ours means it is armed. The outer bwrap armed before
@@ -3227,7 +3228,7 @@ while xy_count "$2"; [ "${xy_n:-0}" -lt "${xy_own:-0}" ]; do
     echo "xyno-sandbox: the sandbox's first process did not come up, the agent is NOT started" >&2
     exit 125
   fi
-  sleep 0.01
+  command -p sleep 0.01
 done
 eval "printf x >&$1" 2>/dev/null || exit 125
 eval "exec $1>&-"
@@ -3430,7 +3431,7 @@ function M.argv(plan, gated)
   end
   vim.list_extend(a, { "--chdir", plan.chdir, "--" })
   if gated then
-    vim.list_extend(a, { "sh", "-c", M.GATE_SCRIPT, "xyno-gate", "@xyno-gate-fd@", "/proc/1/status", "/proc/self/status" })
+    vim.list_extend(a, { "/bin/sh", "-c", M.GATE_SCRIPT, "xyno-gate", "@xyno-gate-fd@", "/proc/1/status", "/proc/self/status" })
   end
   if plan.net then
     local n = plan.net

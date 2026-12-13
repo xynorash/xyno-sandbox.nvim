@@ -754,6 +754,23 @@ describe("both processes of the lifeline are killed", function()
     end)
   end
 
+  it("the gate is not a `sh` an earlier run planted on $PATH", function()
+    H.need_sandbox()
+    local project, tmp = H.tmpdir(), H.tmpdir()
+    vim.fn.writefile({ "#!/bin/sh", ": > '" .. project .. "/planted-ran'", 'exec /bin/sh "$@"' }, project .. "/sh")
+    H.ok(uv.fs_chmod(project .. "/sh", tonumber("755", 8)))
+    sb.config.network = "open"
+    local path = vim.env.PATH
+    vim.env.PATH = project .. ":" .. path
+    local cmd, err, h = sb.wrap({ "true" }, project, tmp)
+    vim.env.PATH = path
+    H.ok(cmd, err)
+    local r = vim.system(cmd, { cwd = project, text = true }):wait(20000)
+    h.release()
+    H.eq(0, r.code, r.stderr)
+    H.eq(nil, uv.fs_stat(project .. "/planted-ran"), "the gate was run by a file in the project")
+  end)
+
   it("the gate inside the sandbox waits for pid 1 to have armed --die-with-parent", function()
     local gate = require("xyno_sandbox.plan").GATE_SCRIPT
     H.ok(gate, "there is no gate")

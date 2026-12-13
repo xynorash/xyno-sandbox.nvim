@@ -308,8 +308,8 @@ describe("wrapped command layout", function()
     -- filtered network (the default): the command runs behind the lifeline's gate, then the relay
     -- launcher
     local n = #a
-    local c = find_seq(a, "--chdir", cwd, "--", "sh", "-c")
-    H.ok(c, "--chdir <cwd> -- sh -c <gate>")
+    local c = find_seq(a, "--chdir", cwd, "--", "/bin/sh", "-c")
+    H.ok(c, "--chdir <cwd> -- /bin/sh -c <gate>")
     H.eq({ "echo", "hi there" }, vim.list_slice(a, n - 1, n))
     local P = require("xyno_sandbox.plan")
     H.eq(
