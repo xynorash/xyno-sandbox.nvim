@@ -1,8 +1,8 @@
 -- Runs OUTSIDE the sandbox, as the job the launcher starts:
 --   env -i <passed env> [perl FRONT --] nvim -u NONE -i NONE --headless --cmd <run this script>
 --     -l /dev/null OWNER_PID OWNER_START FRONT_PID GUARD -- bwrap ...
--- GUARD: "-", or what the supervisor of the project's names guards (fsguard.lua; its code is put in
--- front of this script, as XYNO_FSGUARD).
+-- GUARD: "-", or what the supervisor guards, as JSON (fsguard.lua; its code is put in front of this script,
+-- as XYNO_FSGUARD, XYNO_RULES and XYNO_SANITIZE). Its rules_file is a sealed memory file with the rules.
 -- The script is run before anything else of Neovim's start-up (--cmd), from the copy the owning
 -- Neovim holds in a sealed memory file: what is on disk now (which an agent may have rewritten) is
 -- never run here.
@@ -452,6 +452,14 @@ local function front()
   local guard_cfg
   if arg[4] and arg[4] ~= "-" then
     guard_cfg = vim.json.decode(arg[4])
+    if guard_cfg.rules_file then
+      local text = slurp(guard_cfg.rules_file)
+      if not text then
+        say("what the supervisor guards cannot be read, nothing was started")
+        return NOT_STARTED
+      end
+      guard_cfg.rules = vim.json.decode(text, { luanil = { object = true, array = true } })
+    end
   end
   if not owner_pid or not owner_start or not arg[3] or arg[5] ~= "--" or #cmd == 0 then
     say("usage: lifeline.lua OWNER_PID OWNER_START FRONT_PID GUARD -- COMMAND...")

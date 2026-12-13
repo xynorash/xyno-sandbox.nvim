@@ -72,9 +72,12 @@ require("xyno_sandbox").setup({
     secret_allow = {},       -- project file names or project-relative paths that are never hidden
     content_scan = true,     -- look inside project files for known token formats and hide the ones that have one (false: do not)
     tree_secrets = true,     -- hide secret NAMES inside the trees shown whole from $HOME (a $PATH entry's parent, toolchains); false: do not
+    guard_new = true,        -- refuse .git, .envrc, .cargo ... anywhere in the project during the run (false: only the end-of-run check)
+    guard_reads = true,      -- check every open, so a file replaced on the host stays hidden or locked (false: mounts only)
     claude_share = {},       -- names below ~/.claude shown read-only (e.g. "settings.json", "CLAUDE.md"); allowlist view only
     symlinks = "warn",       -- "warn": list links that leave the project | "refuse": do not start while one has a readable target
   },
+  claude_config = false,     -- true: your Claude configuration inside the sandbox (see "Your Claude configuration")
 })
 ```
 
@@ -295,16 +298,43 @@ Why not the other mechanisms: Landlock rules name directories, not file names; f
 
 What it costs and changes, measured (Linux 7.3, x86_64):
 
-- creating or renaming a file takes about 80 to 115 µs instead of 7; opening an existing file without `O_CREAT`, reading and writing are untouched. A clean `cargo build` of a small project took 5.0 to 5.2 s with it and 4.9 to 5.0 s without; a launch takes about 10 ms longer.
+- creating or renaming a file takes about 80 to 115 µs instead of 7; reading and writing are untouched (for the cost of an open see "A file replaced on the host"). A clean `cargo build` of a small project took 5.0 to 5.2 s with it and 4.9 to 5.0 s without; a launch takes about 10 ms longer.
 - `openat2` and `io_uring_setup` answer `ENOSYS` (a filter cannot read their arguments), so programs fall back to `openat`; the x32 ABI is refused. 32-bit programs are supervised too.
 - a signal that arrives in the moment before the supervisor takes a call can make it return `EINTR` if the handler was installed **without** `SA_RESTART` (with a signal every 200 µs: about 2 % of `mkdir`s; with `SA_RESTART`: none in 60000). The kernel has no option to defer that.
 - it needs Linux 5.9 or newer on x86_64 or aarch64 (aarch64 is not tested).
 
-`policy = { guard_new = false }` turns it off; the end-of-run check below still moves such names away.
+`policy = { guard_new = false }` turns it off (the supervisor still runs for the opens, see below); the end-of-run check below still moves such names away.
+
+## Your Claude configuration (`claude_config = true`, off by default; allowlist view)
+
+By default the agent sees of `~/.claude` only its login and this project's transcripts, so it does not behave like your own `claude`. With `claude_config = true` it also gets, read-only:
+
+- `CLAUDE.md`, `commands/`, `agents/`, `skills/`, `output-styles/`, `rules/` and the installed plugins (`plugins/cache`, `plugins/marketplaces` and their two indexes; never `plugins/data`, which can hold what was said in other projects), and `hooks/` once a hook is approved (also the targets of links in these, never a credential path). Inside them, secret names (the project list, also a source file called `secrets.ts`; let one through with `policy.secret_allow`) and files with a known token format are hidden. A `CLAUDE.md` with a token is left out.
+- `settings.json` as a copy without `apiKeyHelper` and the other commands that produce credentials, without `env` variables the sandbox would strip, without strings that are a token or a URL with a password, and without `enableAllProjectMcpServers`.
+- `~/.claude.json` (the private copy, as always).
+
+What would **run by itself** is left out until you approve it: every hook, `statusLine` / `fileSuggestion` command, MCP server (yours and this project's local ones) and plugin that ships hooks, MCP or language servers. The preview lists them with what they run; `e` approves one for this launch or for the project. The approval is logged and names that exact definition: change it and it is asked again, and the preview opens again when there is something new to decide. An approved MCP server gets its environment without the secret variables (the preview names the ones withheld) and without request headers: a server that needs a token does not get it. An approved hook or server runs **inside** the sandbox, with its network allowlist and hidden paths.
+
+**Folder trust is kept per project.** The agent's answer to "do you trust this folder?" (and to the project's MCP servers) is remembered in this plugin's state and put into the copy of the next run. It is never written to your real `~/.claude.json`: the agent writes the copy, and trust there would let a project's hooks run outside the sandbox.
+
+## A file replaced on the host during the run (`policy.guard_reads`, on by default)
+
+A mount sits on a directory entry. When a program outside the sandbox renames a new file over a hidden or locked one (an atomic save: many editors and tools), or removes it, the kernel takes the mount away with the old entry, and the new file would show through. So the supervisor of the names also performs every open in the sandbox (all but `O_PATH`, which can neither read nor write) and every `unlink`, `rmdir` and `truncate`. It resolves the path once, judges the very object it reached by the kernel's own path of it (`rules.lua`), and opens that same object: nothing can be swapped between the judgement and the open.
+
+- A secret that lost its mount reads as the empty file the mount showed (inside a secret directory: not found), and cannot be written, removed, renamed or hard-linked. So does a **new** file or directory with a secret name that appears during the run, wherever the launch would have hidden it (same names, depth and skipped directories; `secret_allow` and approved `unhide` paths stay readable). Listed credential paths in `$HOME` count whether or not they existed at launch. An editor's copy of a secret (`name~`, `.name.swp`, `name___jb_tmp___`) is that secret. In the trees shown from `$HOME`, only files made or changed since the launch are judged by name.
+- A locked file (`.envrc`, `.cargo/config.toml`, `policy.readonly`, the agent's settings...) that was saved on the host stays unwritable; a `.git/config` rewritten on the host is read as a copy without credentials made at that moment.
+- What the agent creates itself is its own, also with a secret name: `cp .env.example .env`, a generated `server.key`, a `.secrets/` directory work as without the sandbox, until a program outside replaces them.
+- The only processes of the sandbox without the filter are bwrap's pid 1 (nothing can be aimed at it: `ptrace`, `process_vm_readv/writev` and `pidfd_open` of pid 1 are refused, its memory is never opened) and the network relay (not dumpable).
+
+Cost, measured on a loaded 16-core machine with the runs niced: an open takes about 50 µs instead of 4; a `grep -r` over 10000 small files took 0.7 s instead of 0.1 s; a clean `cargo build` with dependencies took 10.4 and 10.9 s against 10.2 and 10.8 s. The supervisor is one process, so programs that open many files in parallel wait for each other. `policy = { guard_reads = false }` turns it off: only the mounts remain, and a replaced hidden file is then readable.
+
+What it cannot do:
+
+- a file is known by its path. A program outside that writes a secret into a file under an unrelated name (an editor's random temporary file, in the instant before it renames it over the secret; a copy you make as `notes.txt`) makes an ordinary file.
+- a file the agent created stays its own if you later write your secret **into** it in place (the same inode); save it as editors do (a new file) or restart the agent.
+- metadata (`stat`, `ls`) of a replaced file is the new file's.
 
 ## Residual risks
-
-**A hidden file replaced on the host during a run is no longer hidden.** It is covered by a mount; when a program outside the sandbox renames a new file over it (atomic save: many editors and tools), the kernel drops that mount in the sandbox and the new file is readable there. Reproduced: a hidden `.env` reads empty, is replaced on the host, and then reads with the new contents. Do not edit secrets in a project while an agent runs on it. Closing this needs every open for reading to be mediated, which this plugin does not do.
 
 The filesystem outside `$HOME` is a read-only view of the whole machine (`/usr`, `/etc`, `/var`, `/opt`, other users' readable files), `$HOME` is an allowlist (default) or a denylist, and network egress is limited to a hostname allowlist. It is not a security boundary against a determined attacker.
 

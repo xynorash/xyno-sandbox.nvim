@@ -137,12 +137,24 @@ policy                  table, default {}
                    the project during the run (every naming system call is
                    performed by a supervisor outside, seccomp; Linux 5.9+,
                    x86_64 or aarch64). README "New names during the run"
+      guard_reads  true (default): the same supervisor checks every open, so
+                   that a hidden or locked file which a program outside replaces
+                   (atomic save) stays hidden or locked, as does a new file
+                   with a secret name; false: the mounts only. README "A file
+                   replaced on the host during the run"
       content_scan true (default): scan project files for known token formats
                    (cloud/forge tokens, private keys) and hide files that have one
       tree_secrets true (default): hide secret names (.ssh, .npmrc, credentials,
                    secrets/ ...) inside the trees shown whole from $HOME
       claude_share names below ~/.claude shown read-only in the sandbox (default
                    none; the login and this project's transcripts are always there)
+
+  claude_config false (default); true: the agent gets your ~/.claude settings
+      (a copy without credentials), CLAUDE.md, commands, agents, skills,
+      output-styles, rules and plugins, read-only with secrets hidden. Hooks,
+      MCP servers and plugins that run something start only once approved in
+      the preview (logged). Folder trust is kept per project for sandbox runs.
+      README "Your Claude configuration"
 
 `sandbox` and `allow_unsandboxed` may also be functions returning the boolean.
 

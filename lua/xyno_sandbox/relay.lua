@@ -9,6 +9,16 @@
 -- sandbox died: the parent changes), and when the proxy's socket no longer exists (the launcher
 -- removes the socket directory on release).
 local uv = vim.uv
+-- The relay is not under the supervisor's filter, and the agent is its parent: it must not be traced or
+-- its memory opened, or it would be a way out of that filter. Not dumpable: the agent has no capability
+-- in this user namespace, so the kernel refuses (PR_SET_DUMPABLE = 4). Said before READY, which is
+-- before anything of the agent runs.
+pcall(function()
+  local ffi = require("ffi")
+  ffi.cdef("int prctl(int option, ...);")
+  local zero = ffi.new("unsigned long", 0)
+  ffi.C.prctl(4, zero, zero, zero, zero)
+end)
 -- nvim starts an RPC server of its own (a unix socket $XDG_RUNTIME_DIR/nvim.<pid>.0): the relay needs
 -- none, and nothing inside the sandbox should be able to connect to it
 pcall(function()

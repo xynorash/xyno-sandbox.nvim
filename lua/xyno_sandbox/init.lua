@@ -43,6 +43,7 @@ M.config = {
   strip_skip_permissions = false, -- true: remove --dangerously-skip-permissions from the command
   home = "allowlist", -- "allowlist": $HOME is empty except explicitly allowed paths | "denylist": all of $HOME readable except the hidden credential paths
   expert_exceptions = false, -- true: "env" exceptions for variables that decide which code runs (LD_PRELOAD, PATH, ...) may be approved
+  claude_config = false, -- true: the agent also gets your Claude settings, CLAUDE.md, commands, agents, skills, rules and plugins (read-only, without secrets); what runs by itself only once approved in the preview
   network = "filtered", -- "filtered" (default-deny egress, allowlist) | "open" (no restriction, shown as OPEN)
   allow_hosts = nil, -- nil: the default list (xyno_sandbox.default_hosts); a list REPLACES it
   policy = {}, -- additive policy lists, see validate_opts()
@@ -129,6 +130,10 @@ end
 ---   guard_new   = true                   refuse, during the run, to create .git, .envrc, .cargo ... anywhere in the
 ---                                        project (fsguard.lua: every naming system call goes through a supervisor);
 ---                                        false: only the end-of-run check moves them away
+---   guard_reads = true                   check every open for reading in the sandbox against the hidden and locked paths
+---                                        and the secret names (the same supervisor), so that a file a program outside
+---                                        replaces during the run stays hidden; false: the mounts alone, which the kernel
+---                                        drops when the file under them is replaced
 ---   symlinks    = "warn"                 "warn" (list them in the preview) | "refuse" (do not start when a
 ---                                        symlink leaves the project and its target is readable)
 --- }
@@ -148,6 +153,7 @@ function M.validate_opts(opts)
     allow_hosts = true,
     home = true,
     expert_exceptions = true,
+    claude_config = true,
   }
   for k in pairs(opts) do
     if not known[k] then
@@ -168,6 +174,9 @@ function M.validate_opts(opts)
   end
   if opts.expert_exceptions ~= nil and type(opts.expert_exceptions) ~= "boolean" then
     errs[#errs + 1] = "expert_exceptions must be a boolean"
+  end
+  if opts.claude_config ~= nil and type(opts.claude_config) ~= "boolean" then
+    errs[#errs + 1] = "claude_config must be a boolean"
   end
   if opts.allow_hosts ~= nil then
     str_list("allow_hosts", opts.allow_hosts, errs, function(e)
@@ -198,6 +207,7 @@ function M.validate_opts(opts)
         content_scan = true,
         tree_secrets = true,
         guard_new = true,
+        guard_reads = true,
       }
       for _, k in ipairs(POLICY_LISTS) do
         pknown[k] = true
@@ -267,6 +277,9 @@ function M.validate_opts(opts)
       end
       if p.guard_new ~= nil and type(p.guard_new) ~= "boolean" then
         errs[#errs + 1] = "policy.guard_new must be a boolean"
+      end
+      if p.guard_reads ~= nil and type(p.guard_reads) ~= "boolean" then
+        errs[#errs + 1] = "policy.guard_reads must be a boolean"
       end
       if p.symlinks ~= nil and p.symlinks ~= "warn" and p.symlinks ~= "refuse" then
         errs[#errs + 1] = 'policy.symlinks must be "warn" or "refuse"'
@@ -351,6 +364,7 @@ local function cfg_view()
     strip_skip_permissions = M.config.strip_skip_permissions == true,
     home = flag("home") == "denylist" and "denylist" or "allowlist",
     expert_exceptions = flag("expert_exceptions") == true,
+    claude_config = flag("claude_config") == true,
   }
 end
 
@@ -435,13 +449,28 @@ end
 
 -- --------------------------------------------------------------------- plan
 
+--- Where the proxy's socket directory of a launch goes: next to Neovim's other temporary files, unless
+--- that is too deep for a unix socket (net.lua refuses a path over 100 bytes; a long $TMPDIR stopped every
+--- agent with a filtered network). Then a name nobody can guess, directly in /tmp.
+local function net_dir()
+  local dir = vim.fn.tempname() .. ".net"
+  if #(dir .. "/proxy.sock") <= 100 then
+    return dir
+  end
+  local random = vim.uv.random(12):gsub(".", function(c)
+    return ("%02x"):format(c:byte())
+  end)
+  return "/tmp/xyno-" .. random .. ".net"
+end
+
 -- Every plan gets its own names: what a launch creates (the empty file that hidden files are bound
 -- to, the private copies, the socket directory) belongs to that launch and is removed with it.
 local function aux_paths()
   return {
     empty = vim.fn.tempname() .. ".empty",
     claude_json = vim.fn.tempname() .. ".claude.json",
-    net_dir = vim.fn.tempname() .. ".net",
+    claude_settings = vim.fn.tempname() .. ".claude-settings.json",
+    net_dir = net_dir(),
     git_dir = vim.fn.tempname() .. ".git",
     -- without this machine's system call table there is nothing to supervise
     guard_dir = require("xyno_sandbox.fsguard").supported and (vim.fn.tempname() .. ".guard") or nil,
@@ -518,6 +547,8 @@ function M.plan(cmd, project, tmp_dir, opts)
     exceptions = excs,
     nvim = vim.v.progpath,
     state_dir = store.dir(),
+    now = os.time(),
+    supervisor_supported = require("xyno_sandbox.fsguard").supported,
     bridge = opts.bridge,
     identity = opts.identity,
   })
@@ -539,18 +570,25 @@ end
 local GUARD_SOURCE = source("fsguard.lua") -- (also what is copied into a sandbox)
 local LIFELINE_SOURCE = (function()
   local text = source("lifeline.lua")
-  -- the supervisor's code travels with the lifeline's, in the same sealed memory file
-  return text and GUARD_SOURCE and ("XYNO_FSGUARD = (function() " .. GUARD_SOURCE .. "\nend)()\n" .. text)
+  -- the supervisor's code (with its rules and the git config sanitizer) travels with the lifeline's, in
+  -- the same sealed memory file
+  local parts = {}
+  for _, m in ipairs({ { "XYNO_RULES", "rules.lua" }, { "XYNO_SANITIZE", "sanitize.lua" } }) do
+    local code = source(m[2])
+    parts[#parts + 1] = code and (m[1] .. " = (function() " .. code .. "\nend)()\n")
+  end
+  return text
+    and GUARD_SOURCE
+    and #parts == 2
+    and (table.concat(parts) .. "XYNO_FSGUARD = (function() " .. GUARD_SOURCE .. "\nend)()\n" .. text)
 end)()
 
-local lifeline_file -- /proc/<this Neovim>/fd/<n>
---- The path of the sealed memory file that holds the lifeline (made at the first use). nil, why.
-local function lifeline_path()
-  if lifeline_file then
-    return lifeline_file
-  end
-  if not LIFELINE_SOURCE then
-    return nil, "lifeline.lua could not be read when the plugin was loaded"
+local sealed_files = {} -- content hash -> /proc/<this Neovim>/fd/<n>
+--- The path of a sealed memory file that holds `text` (made at the first use). nil, why.
+local function sealed(text)
+  local key = vim.fn.sha256(text)
+  if sealed_files[key] then
+    return sealed_files[key]
   end
   local ffi = require("ffi")
   -- (under names of our own: another plugin may have declared these already)
@@ -569,8 +607,8 @@ local function lifeline_path()
     return nil, "memfd_create failed (errno " .. ffi.errno() .. ")"
   end
   local at = 0
-  while at < #LIFELINE_SOURCE do
-    local rest = LIFELINE_SOURCE:sub(at + 1)
+  while at < #text do
+    local rest = text:sub(at + 1)
     local n = tonumber(C.xyno_write(fd, rest, #rest))
     if n <= 0 then
       C.xyno_close(fd)
@@ -583,8 +621,16 @@ local function lifeline_path()
     C.xyno_close(fd)
     return nil, "the memory file of the lifeline could not be sealed"
   end
-  lifeline_file = ("/proc/%d/fd/%d"):format(vim.uv.os_getpid(), fd)
-  return lifeline_file
+  sealed_files[key] = ("/proc/%d/fd/%d"):format(vim.uv.os_getpid(), fd)
+  return sealed_files[key]
+end
+
+--- The path of the sealed memory file that holds the lifeline. nil, why.
+local function lifeline_path()
+  if not LIFELINE_SOURCE then
+    return nil, "lifeline.lua could not be read when the plugin was loaded"
+  end
+  return sealed(LIFELINE_SOURCE)
 end
 
 local owner_start -- this Neovim's start time: with the pid, it names this process and no later one
@@ -678,9 +724,20 @@ function M.argv(plan)
   local keep = M.front_perl and { M.front_perl, "-t", "-X", "-e", M.FRONT_PERL, "--" } or {}
   vim.list_extend(keep, { vim.v.progpath, "-u", "NONE", "-i", "NONE", "--headless" })
   vim.list_extend(keep, { "--cmd", "lua " .. LOADER:format(assert(lifeline_path())) })
-  local guard_new = plan.guard_new and vim.json.encode({ project = plan.project, names = plan_mod.GUARDED_NAMES })
-    or "-"
-  vim.list_extend(keep, { "-l", "/dev/null", pid, start, "@xyno-front-pid@", guard_new, "--" })
+  -- what the supervisor guards. The rules by path can be long (too long for an argument): they are in a
+  -- memory file nothing can change.
+  local guard = "-"
+  local s = plan.supervisor
+  if s then
+    guard = vim.json.encode({
+      project = plan.project,
+      names = s.names and plan_mod.GUARDED_NAMES or nil,
+      rules_file = s.rules and assert(sealed(vim.json.encode(s.rules))) or nil,
+      empty_file = s.empty_file,
+      empty_dir = s.empty_dir,
+    })
+  end
+  vim.list_extend(keep, { "-l", "/dev/null", pid, start, "@xyno-front-pid@", guard, "--" })
   for i, v in ipairs(keep) do
     table.insert(a, at + i - 1, v)
   end
@@ -868,11 +925,49 @@ local function sweep(h)
   end
 end
 
+--- The folder-trust answers of the run, from the agent's private copy of its config, kept in this
+--- plugin's own state (never written to the real ~/.claude.json: an agent writes the copy, and trust there
+--- would let a project's hooks run OUTSIDE the sandbox).
+local function keep_trust(plan)
+  local c = plan.claude_json
+  local f = c and io.open(c.copy, "rb")
+  if not f then
+    return
+  end
+  local ok, data = pcall(vim.json.decode, f:read("*a"))
+  f:close()
+  local projects = ok and type(data) == "table" and type(data.projects) == "table" and data.projects
+  if not projects then
+    return
+  end
+  local agent_config = require("xyno_sandbox.agent_config")
+  local function answered(dir)
+    return agent_config.trust_of(projects[vim.uv.fs_realpath(dir) or dir]) or agent_config.trust_of(projects[dir])
+  end
+  -- a worktree's answers are the project's (claude records them under either of the two)
+  local owner = c.identity or plan.project
+  local found = answered(plan.project)
+  if c.identity then
+    found = vim.tbl_extend("force", answered(c.identity) or {}, found or {})
+    found = next(found) and found or nil
+  end
+  if found and store.set_trust(owner, found) then
+    store.log({
+      project = owner,
+      kind = "trust",
+      value = table.concat(vim.fn.sort(vim.tbl_keys(found)), ","),
+      decision = "recorded",
+      scope = "project",
+    })
+  end
+end
+
 local function release(h)
   if h.released then
     return
   end
   h.released = true
+  pcall(keep_trust, h.plan)
   live[h.id] = nil
   if h.proxy then
     pcall(h.proxy.close)
@@ -1010,23 +1105,52 @@ end
 --- sandbox gets holds the current project's entry only. A file that does not parse is not shared at
 --- all (the agent then starts from a fresh config). The copy is private (0600).
 --- @return boolean
-function M.write_scrubbed_claude_json(src, dest, project, identity)
+function M.write_scrubbed_claude_json(src, dest, project, identity, approved)
   local f = io.open(src, "rb")
-  if not f then
-    return false
+  local raw = f and f:read("*a")
+  if f then
+    f:close()
   end
-  local raw = f:read("*a")
-  f:close()
-  local ok, data = pcall(vim.json.decode, raw)
+  local trust = store.trust(identity or project)
+  -- no config yet, and something to give the agent all the same
+  local ok, data = pcall(vim.json.decode, raw or ((approved or trust) and "{}" or ""))
   if not ok or type(data) ~= "table" or vim.islist(data) and #data > 0 then
     return false -- (a list, a number, null: not a config; the agent starts from a fresh one)
   end
+  local agent_config = require("xyno_sandbox.agent_config")
+  local mcp = approved
+    and function(servers)
+      return agent_config.servers(servers, approved, function(name, value)
+        return #plan_mod.scrub_names({ [name] = value }, false, (M.config.policy or {}).scrub) > 0
+          or #require("xyno_sandbox.scan").text(value) > 0
+      end)
+    end
   -- the record of the project the directory stands for too: its trust answer holds for its worktrees
   local keys = { project, vim.uv.fs_realpath(project) }
   if identity then
     keys[#keys + 1], keys[#keys + 2] = identity, vim.uv.fs_realpath(identity)
   end
-  data = require("xyno_sandbox.sanitize").claude_json(data, keys)
+  data = require("xyno_sandbox.sanitize").claude_json(data, keys, mcp)
+  -- what was answered in an earlier sandbox run of this project (folder trust); in a worktree, under
+  -- both spellings: claude keys its record by the repository's main directory
+  if trust then
+    if type(data.projects) ~= "table" or next(data.projects) == nil then
+      data.projects = {}
+    end
+    local targets = { vim.uv.fs_realpath(project) or project }
+    if identity then
+      targets[#targets + 1] = vim.uv.fs_realpath(identity) or identity
+    end
+    for _, key in ipairs(targets) do
+      local entry = type(data.projects[key]) == "table" and data.projects[key] or {}
+      for k, v in pairs(trust) do
+        if entry[k] == nil or entry[k] == false or (type(entry[k]) == "table" and next(entry[k]) == nil) then
+          entry[k] = vim.deepcopy(v)
+        end
+      end
+      data.projects[key] = entry
+    end
+  end
   local out = assert(vim.uv.fs_open(dest, "w", tonumber("600", 8)))
   vim.uv.fs_write(out, vim.json.encode(data))
   vim.uv.fs_close(out)
@@ -1046,12 +1170,19 @@ local function prepare(plan)
   if plan.claude_json then
     -- a private COPY: it works, but nothing the sandbox writes reaches the real file
     local c = plan.claude_json
-    local ok = M.write_scrubbed_claude_json(c.src, c.copy, c.project, c.identity)
+    local ok = M.write_scrubbed_claude_json(c.src, c.copy, c.project, c.identity, c.approved)
     if ok then
       temp[#temp + 1] = c.copy
     else
       plan.claude_json = nil
     end
+  end
+  local settings = plan.claude and plan.claude.config and plan.claude.config.settings
+  if settings then
+    local out = assert(vim.uv.fs_open(settings.copy, "w", tonumber("600", 8)))
+    vim.uv.fs_write(out, vim.json.encode(settings.data))
+    vim.uv.fs_close(out)
+    temp[#temp + 1] = settings.copy
   end
   if plan.needs.git_dir then
     vim.fn.mkdir(plan.needs.git_dir, "p", tonumber("700", 8))
@@ -1071,12 +1202,16 @@ local function prepare(plan)
       vim.uv.fs_chmod(g.copy, tonumber("600", 8))
     end
   end
-  if plan.guard_new then
-    vim.fn.mkdir(plan.guard_new.dir, "p", tonumber("700", 8))
-    temp[#temp + 1] = plan.guard_new.dir
-    local out = assert(io.open(plan.guard_new.script, "wb"))
+  if plan.supervisor then
+    local s = plan.supervisor
+    vim.fn.mkdir(s.dir, "p", tonumber("700", 8))
+    temp[#temp + 1] = s.dir
+    local out = assert(io.open(s.script, "wb"))
     out:write(GUARD_SOURCE)
     out:close()
+    -- what a secret or locked path shows once its mount is gone
+    vim.fn.writefile({}, s.empty_file)
+    vim.fn.mkdir(s.empty_dir, "p", tonumber("700", 8))
   end
   for _, g in ipairs(plan.needs.git_pins or {}) do
     local out = assert(io.open(g.copy, "wb"))
@@ -1324,6 +1459,25 @@ local function real_path(path)
   end
 end
 
+local bridge_rules = setmetatable({}, { __mode = "k" }) -- plan -> its rules, resolved
+
+--- Is `real` a secret by the rules the supervisor applies during the run? (A file a program created
+--- after the launch has no mount. What the agent made itself cannot be told apart here: refused too.)
+local function secret_by_name(plan, real)
+  local spec = plan.supervisor and plan.supervisor.rules
+  if not spec then
+    return false
+  end
+  local r = bridge_rules[plan]
+  if not r then
+    local rules = require("xyno_sandbox.rules")
+    r = rules.new(rules.canonical(spec, vim.uv.fs_realpath))
+    bridge_rules[plan] = r
+  end
+  local st = vim.uv.fs_stat(real)
+  return r.secret(real, st ~= nil and st.type == "directory", st and st.ctime.sec) ~= nil
+end
+
 --- What the sandbox of `plan` gets when it opens `path` itself: the real path and "rw" or "ro"; nil
 --- when it cannot read the file (hidden, not mounted, another view). Computed from the very mounts of
 --- the command line, in the order bwrap applies them. An editor integration that shows files to the
@@ -1352,7 +1506,7 @@ function M.sees(plan, path)
       end
     end
   end
-  if not state then
+  if not state or secret_by_name(plan, real) then
     return nil
   end
   return real, state

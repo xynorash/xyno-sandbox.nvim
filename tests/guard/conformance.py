@@ -188,4 +188,107 @@ show("tar", lambda: (subprocess.run("tar -C tree -cf tree.tar . && mkdir un && t
 show("rm and recreate", lambda: (shutil.rmtree("tree"), os.mkdir("tree"), sorted(os.listdir("tree")))[2])
 show("umask 077", lambda: (os.umask(0o077), create("private"), os.mkdir("privdir"), mode("private"), mode("privdir"), os.umask(0o027))[3:5])
 
+# opening for reading, removing and truncating are performed by the supervisor too
+def opened(path, flags=os.O_RDONLY, **kw):
+    fd = os.open(path, flags, **kw)
+    try:
+        s = os.fstat(fd)
+        return "fd cloexec=%s %s" % (not os.get_inheritable(fd), stat.filemode(s.st_mode)[0])
+    finally:
+        os.close(fd)
+
+
+show("open read", lambda: (create("o", data=b"content"), read("o"))[1])
+show("open missing", lambda: opened("o-missing"))
+show("open missing dir", lambda: opened("no/such/file"))
+show("open empty", lambda: opened(""))
+show("open below file", lambda: opened("o/x"))
+show("open slash after file", lambda: opened("o/"))
+show("open directory", lambda: opened("d"))
+show("open directory to write", lambda: opened("d", os.O_WRONLY))
+show("open O_DIRECTORY file", lambda: opened("o", os.O_RDONLY | os.O_DIRECTORY))
+show("open dot", lambda: opened("."))
+show("open dotdot", lambda: opened("d/.."))
+show("open above root", lambda: opened("/../../etc/passwd"))
+show("open trunc", lambda: (opened("o", os.O_WRONLY | os.O_TRUNC), mode("o"))[1])
+show("open append", lambda: (opened("o", os.O_WRONLY | os.O_APPEND), mode("o"))[1])
+show("open nonblock", lambda: opened("o", os.O_RDONLY | os.O_NONBLOCK))
+show("open tmpfile", lambda: opened(".", os.O_WRONLY | os.O_TMPFILE))
+show("tmpfile gets a name", lambda: (lambda fd: (os.write(fd, b"named"), os.link("/proc/self/fd/%d" % fd, "tmp-named"), os.close(fd), read("tmp-named"))[3])(os.open(".", os.O_RDWR | os.O_TMPFILE, 0o600)))
+show("symlink to file", lambda: (os.symlink("o", "lo"), create("o", data=b"via"), read("lo"))[2])
+show("symlink to dir", lambda: (os.symlink("d", "ld"), opened("ld/."), opened("ld/"))[2])
+show("symlink loop", lambda: (os.symlink("loop-b", "loop-a"), os.symlink("loop-a", "loop-b"), opened("loop-a"))[2])
+show("symlink nofollow", lambda: opened("lo", os.O_RDONLY | os.O_NOFOLLOW))
+show("symlink dir nofollow directory", lambda: opened("ld", os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY))
+show("symlink absolute", lambda: (os.symlink("/etc/passwd", "lp"), read("lp")[:4])[1])
+show("symlink dangling", lambda: (os.symlink("nowhere", "dangling"), opened("dangling"))[1])
+show("open O_PATH", lambda: opened("o", os.O_PATH))
+show("reopen O_PATH", lambda: (lambda fd: (read("/proc/self/fd/%d" % fd), os.close(fd))[0])(os.open("o", os.O_PATH)))
+show("reopen deleted", lambda: (create("del", data=b"gone"), (lambda fd: (os.remove("del"), read("/proc/self/fd/%d" % fd), os.close(fd))[1])(os.open("del", os.O_RDONLY)))[1])
+show("reopen pipe", lambda: (lambda r, w: (os.write(w, b"piped"), os.close(w), read("/dev/fd/%d" % r), os.close(r))[2])(*os.pipe()))
+show("proc self status", lambda: read("/proc/self/status")[:5])
+show("proc mounts", lambda: len(read("/proc/mounts")) > 100)
+show("proc net", lambda: read("/proc/net/dev").split()[0])
+show("proc self cwd", lambda: read("/proc/self/cwd/o")[:3])
+show("proc thread-self", lambda: len(read("/proc/thread-self/stat")) > 10)
+show("proc pid 1 status", lambda: read("/proc/1/status")[:5])
+show("proc listing", lambda: "1" in os.listdir("/proc"))
+show("dev null", lambda: create("/dev/null", os.O_WRONLY, data=b"x"))
+show("dev zero", lambda: (lambda fd: (os.read(fd, 4), os.close(fd))[0])(os.open("/dev/zero", os.O_RDONLY)))
+show("no terminal", lambda: opened("/dev/tty"))
+
+
+def terminal():
+    import pty
+
+    pid, fd = pty.fork()
+    if pid == 0:
+        t = os.open("/dev/tty", os.O_RDWR)
+        os.write(t, b"on the tty " + os.ttyname(t).encode()[:5])
+        os._exit(0)
+    out = b""
+    try:
+        while True:
+            got = os.read(fd, 100)
+            if not got:
+                break
+            out += got
+    except OSError:
+        pass
+    os.waitpid(pid, 0)
+    os.close(fd)
+    return out
+
+
+show("pty and /dev/tty", terminal)
+
+
+def interrupted_fifo():
+    os.mkfifo("lonely", 0o600)
+    r = subprocess.run("timeout 1 cat lonely; echo $?", shell=True, capture_output=True)
+    return r.stdout
+
+
+show("fifo with no writer, caller killed", interrupted_fifo)
+show("unlink", lambda: (create("u"), os.unlink("u"), os.path.exists("u"))[2])
+show("unlink missing", lambda: os.unlink("u"))
+show("unlink dir", lambda: os.unlink("d"))
+show("unlink trailing slash", lambda: os.unlink("o/"))
+show("unlink link not target", lambda: (os.unlink("lo"), os.path.exists("o"))[1])
+show("unlinkat dirfd", lambda: (create("d/gone"), os.unlink("gone", dir_fd=dfd), os.path.exists("d/gone"))[2])
+show("rmdir", lambda: (os.mkdir("rd"), os.rmdir("rd"), os.path.exists("rd"))[2])
+show("rmdir non-empty", lambda: os.rmdir("d"))
+show("rmdir file", lambda: os.rmdir("o"))
+show("rmdir dot", lambda: os.rmdir("."))
+show("unlink in ro", lambda: os.unlink("/etc/passwd"))
+show("unlink a mount point", lambda: os.rmdir("/dev/pts"))
+show("truncate", lambda: (create("tr", data=b"123456"), os.truncate("tr", 3), read("tr"))[2])
+show("truncate longer", lambda: (os.truncate("tr", 5), read("tr"))[1])
+show("truncate negative", lambda: os.truncate("tr", -1))
+show("truncate dir", lambda: os.truncate("d", 0))
+show("truncate missing", lambda: os.truncate("tr-missing", 0))
+show("truncate ro", lambda: os.truncate("/etc/passwd", 0))
+show("truncate through link", lambda: (os.symlink("tr", "ltr"), os.truncate("ltr", 1), read("tr"))[2])
+show("rename directory with content", lambda: (os.makedirs("mv/a/b"), create("mv/a/b/f", data=b"deep"), os.rename("mv", "mv2"), read("mv2/a/b/f"))[3])
+
 print("\n".join(report))
