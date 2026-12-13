@@ -443,13 +443,27 @@ end
 
 -- --------------------------------------------------------------------- plan
 
+--- Where the proxy's socket directory of a launch goes: next to Neovim's other temporary files, unless
+--- that is too deep for a unix socket (net.lua refuses a path over 100 bytes; a long $TMPDIR stopped every
+--- agent with a filtered network). Then a name nobody can guess, directly in /tmp.
+local function net_dir()
+  local dir = vim.fn.tempname() .. ".net"
+  if #(dir .. "/proxy.sock") <= 100 then
+    return dir
+  end
+  local random = vim.uv.random(12):gsub(".", function(c)
+    return ("%02x"):format(c:byte())
+  end)
+  return "/tmp/xyno-" .. random .. ".net"
+end
+
 -- Every plan gets its own names: what a launch creates (the empty file that hidden files are bound
 -- to, the private copies, the socket directory) belongs to that launch and is removed with it.
 local function aux_paths()
   return {
     empty = vim.fn.tempname() .. ".empty",
     claude_json = vim.fn.tempname() .. ".claude.json",
-    net_dir = vim.fn.tempname() .. ".net",
+    net_dir = net_dir(),
     git_dir = vim.fn.tempname() .. ".git",
     -- without this machine's system call table there is nothing to supervise
     guard_dir = require("xyno_sandbox.fsguard").supported and (vim.fn.tempname() .. ".guard") or nil,

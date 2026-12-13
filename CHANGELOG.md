@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### A deep `$TMPDIR` no longer stops the agent
+
+- With a long temporary directory the proxy's unix socket path exceeded 100 bytes and every launch with a filtered network was refused ("socket path too long"). The socket directory then goes to a private, unguessable directory in `/tmp`.
+
 ### Security: a file replaced on the host stays hidden; two ways out of the supervisor closed
 
 - A hidden or locked file that a program outside renamed a new file over (an atomic save) lost its mount and was readable (or writable) in the running sandbox. The supervisor now performs every open (but `O_PATH`), `unlink`, `rmdir` and `truncate`, judges the object it reached by its path (`lua/xyno_sandbox/rules.lua`) and opens that same object. New files with secret names are hidden too; what the agent created stays its own. `policy.guard_reads` (default true). Specs: `tests/replaced_spec.lua` with `tests/guard/reader.py` and `tricks.py`; the control run with `guard_reads = false` sees the leak.
