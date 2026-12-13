@@ -270,19 +270,25 @@ describe("killed at random moments of the start-up, nothing of the sandbox survi
     local early, late = kill_rounds(L, function(l, n)
       local job = vim.system(l.argv(n), { cwd = l.project })
       return function()
-        for _, p in ipairs(H.procs("sleep " .. n .. " ")) do
-          if p[1] ~= job.pid and p[2]:find("lifeline.lua", 1, true) and ppid_of(p[1]) == job.pid then
-            if uv.kill(p[1], 9) == 0 then
-              hit = hit + 1
+        -- a round that comes before the holder exists kills it the moment it appears
+        local holder
+        vim.wait(GONE_MS, function()
+          for _, p in ipairs(H.procs("sleep " .. n .. " ")) do
+            if p[2]:find("lifeline.lua", 1, true) and ppid_of(p[1]) == job.pid then
+              holder = p[1]
             end
           end
+          return holder ~= nil
+        end, 1)
+        if holder and uv.kill(holder, 9) == 0 then
+          hit = hit + 1
         end
         -- the job must end by itself; a failure of that shows as survivors
         job:wait(GONE_MS)
       end
     end)
     H.ok(early + late == ITERS)
-    H.ok(hit > 0, "no holder was ever found (the job process is " .. L.argv("0")[1] .. ")")
+    H.eq(ITERS, hit, "a round found no holder to kill")
   end)
 
   it("the Neovim that built the sandbox, while another process runs the command", function()
