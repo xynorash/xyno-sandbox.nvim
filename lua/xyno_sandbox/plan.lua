@@ -11,6 +11,7 @@
 -- launcher (xyno_sandbox.wrap) and the preview (:XynoSandboxPolicy) both
 -- consume the same plan, so what is shown is what runs.
 local M = {}
+local rules = require("xyno_sandbox.rules")
 
 -- ----------------------------------------------------------------- policy
 
@@ -1284,72 +1285,8 @@ local function resolve_gitfile(probes, dotgit, dir)
   return out
 end
 
---- Lua pattern of a glob (`*` = any characters), anchored.
-local function glob_pattern(g)
-  return "^" .. g:gsub("[%^%$%(%)%%%.%[%]%+%-%?]", "%%%0"):gsub("%*", ".*") .. "$"
-end
-
---- A matcher for base names: `globs` (`*` = any characters) minus `except`, case-insensitive, public keys
---- (`*.pub`) never. Built once per list: exact names are a set lookup, `prefix*` and `*suffix` are bucketed by
---- their first / last character, only the rest runs a Lua pattern. A walk over a directory of 100000 files
---- compiled every glob again for every file (18 s); this is a few hundred milliseconds.
---- @return fun(name: string): boolean
-function M.secret_matcher(globs, except)
-  local exact, ex_set, prefix, suffix, mixed = {}, {}, {}, {}, {}
-  for _, e in ipairs(except or {}) do
-    ex_set[e:lower()] = true
-  end
-  for _, g in ipairs(globs) do
-    local l = g:lower()
-    local stars = select(2, l:gsub("%*", ""))
-    if stars == 0 then
-      exact[l] = true
-    elseif stars == 1 and l:sub(-1) == "*" and #l > 1 then
-      local pre = l:sub(1, -2)
-      local c = pre:sub(1, 1)
-      prefix[c] = prefix[c] or {}
-      table.insert(prefix[c], pre)
-    elseif stars == 1 and l:sub(1, 1) == "*" and #l > 1 then
-      local suf = l:sub(2)
-      local c = suf:sub(-1)
-      suffix[c] = suffix[c] or {}
-      table.insert(suffix[c], suf)
-    else
-      mixed[#mixed + 1] = glob_pattern(l)
-    end
-  end
-  return function(name)
-    local n = name:lower()
-    if n:sub(-4) == ".pub" or ex_set[n] then
-      return false
-    end
-    if exact[n] then
-      return true
-    end
-    local list = prefix[n:sub(1, 1)]
-    if list then
-      for _, pre in ipairs(list) do
-        if n:sub(1, #pre) == pre then
-          return true
-        end
-      end
-    end
-    list = suffix[n:sub(-1)]
-    if list then
-      for _, suf in ipairs(list) do
-        if #n >= #suf and n:sub(-#suf) == suf then
-          return true
-        end
-      end
-    end
-    for _, pat in ipairs(mixed) do
-      if n:match(pat) then
-        return true
-      end
-    end
-    return false
-  end
-end
+--- A matcher for base names (rules.lua: the supervisor tells the same names during the run).
+M.secret_matcher = rules.secret_matcher
 
 local matchers = setmetatable({}, { __mode = "k" })
 
@@ -1361,6 +1298,12 @@ function M.is_secret_name(name, globs, except)
     matchers[globs] = c
   end
   return c.f(name)
+end
+
+--- Is `name` a secret, or a copy an editor makes of one while saving it (`key.pem~`, `.env.swp`)?
+function M.is_secret_copy(name, globs, except)
+  local of = rules.backed_up(name:lower())
+  return M.is_secret_name(name, globs, except) or (of ~= nil and M.is_secret_name(of, globs, except))
 end
 
 --- One walk of the project down to `depth`: every `.git` (dir or file, plus the real gitdirs
@@ -1427,7 +1370,7 @@ local function walk(probes, project, depth, opts)
     for _, e in ipairs(entries) do
       local name, ty = e[1], e[2]
       if ty == "file" or ty == "link" then
-        local hit = opts.secrets and M.is_secret_name(name, opts.secrets, opts.except)
+        local hit = opts.secrets and M.is_secret_copy(name, opts.secrets, opts.except)
         if not hit and #paths > 0 and plast[name:lower()] then
           local full = (dir .. "/" .. name):lower()
           for _, sfx in ipairs(paths) do
@@ -1511,7 +1454,7 @@ local function walk_tree(probes, root, depth, opts, budget)
       local name, ty = e[1], e[2]
       local full = dir .. "/" .. name
       if ty == "file" or ty == "link" then
-        local hit = M.is_secret_name(name, opts.globs, opts.except)
+        local hit = M.is_secret_copy(name, opts.globs, opts.except)
         if not hit and plast[name:lower()] then
           local low = full:lower()
           for _, sfx in ipairs(paths) do
@@ -1812,6 +1755,15 @@ local function basename(p)
   return p:match("([^/]*)$")
 end
 
+local function sorted_keys(set)
+  local out = {}
+  for k in pairs(set) do
+    out[#out + 1] = k
+  end
+  table.sort(out)
+  return out
+end
+
 -- Project directories that are not a project: the sandbox never mounts them writable and never
 -- leaves placeholders in them (a stray empty .git in /tmp made unrelated tools think /tmp is a
 -- repository).
@@ -1954,9 +1906,24 @@ function M.build(input)
     end
   end
 
-  -- new protected names are refused during the run (fsguard.lua)
-  if policy.guard_new ~= false and not at_home and aux.guard_dir then
-    plan.guard_new = { dir = aux.guard_dir, script = aux.guard_dir .. "/fsguard.lua", nvim = input.nvim or "nvim" }
+  -- the supervisor (fsguard.lua): new protected names are refused during the run, and every open is
+  -- checked against what is secret or locked, by path (rules.lua), so that a mount a host program
+  -- took away by replacing the file does not uncover it
+  local supervise_names = policy.guard_new ~= false and not at_home
+  local supervise_reads = policy.guard_reads ~= false
+  if aux.guard_dir and (supervise_names or supervise_reads) then
+    plan.supervisor = {
+      dir = aux.guard_dir,
+      script = aux.guard_dir .. "/fsguard.lua",
+      nvim = input.nvim or "nvim",
+      names = supervise_names,
+      reads = supervise_reads,
+      empty_file = aux.guard_dir .. "/empty",
+      empty_dir = aux.guard_dir .. "/emptydir",
+    }
+  elseif input.supervisor_supported == false and supervise_reads then
+    plan.notes[#plan.notes + 1] = "no supervisor on this machine: a hidden file that a program outside replaces"
+      .. " during the run becomes readable"
   end
 
   -- the agent command
@@ -2336,7 +2303,7 @@ function M.build(input)
         end
       end
     end
-    local helper = plan.net and plan.net.nvim or plan.guard_new and plan.guard_new.nvim
+    local helper = plan.net and plan.net.nvim or plan.supervisor and plan.supervisor.nvim
     if helper and helper:sub(1, 1) == "/" then
       allow_other(helper, "the network relay's nvim")
       local real = probes.realpath and probes.realpath(helper)
@@ -2382,8 +2349,12 @@ function M.build(input)
   end
   local hseen, unhide_used = {}, {}
   local link_seen = {}
+  local rule_hidden = {} -- paths that stay secret for the whole run, whatever is put there
   local hide
   hide = function(p, why)
+    if not exc_by.unhide[p] then
+      rule_hidden[p] = true
+    end
     -- bwrap cannot mount on a symlink ("Can't mount on symlink destination"): hide what it points to
     -- (a project `.env -> ../secrets/env`, a dotfile manager's `~/.npmrc -> dotfiles/npmrc`). The link
     -- itself stays, and reads the hidden target.
@@ -2450,6 +2421,7 @@ function M.build(input)
   local function hide_creds(base)
     for _, p in ipairs(M.HIDDEN) do
       hide(base .. p, "credentials")
+      hide(base .. p .. "~", "an editor's copy of credentials")
     end
     for _, g in ipairs(M.HIDDEN_GLOBS) do
       for _, p in ipairs(probes.glob(base .. g)) do
@@ -2465,6 +2437,7 @@ function M.build(input)
   -- and their parents, policy.home_allow): ~/dotfiles/bin on $PATH shows ~/dotfiles whole, with
   -- its .ssh, .npmrc and credentials. Hidden by name like the project's secrets; not by content.
   plan.tree_secrets = {}
+  local tree_rule
   if policy.tree_secrets ~= false and (home_mode == "allowlist" or #plan.homes.allow > 0) then
     local trees, tseen = {}, {}
     for _, list in ipairs({ plan.home_allow, plan.homes.allow }) do
@@ -2482,6 +2455,7 @@ function M.build(input)
         texcept[#texcept + 1] = a
       end
     end
+    tree_rule = { roots = trees, globs = tglobs, except = texcept }
     local budget = { dirs = M.TREE_MAX_DIRS }
     local gkey = table.concat(tglobs, ",") .. "|" .. table.concat(texcept, ",")
     for _, t in ipairs(trees) do
@@ -2562,6 +2536,7 @@ function M.build(input)
     end
   end
   local w = { gits = {}, members = {}, secrets = {}, links = {}, truncated = false }
+  local secret_rule
   if not shared then
     local want_secrets = policy.project_secrets ~= false and not at_home
     local globs, except
@@ -2573,6 +2548,9 @@ function M.build(input)
           except[#except + 1] = a
         end
       end
+    end
+    if want_secrets then
+      secret_rule = { globs = globs, except = except }
     end
     w = walk(probes, project, tonumber(policy.scan_depth) or M.SCAN_DEPTH, {
       secrets = globs,
@@ -3238,6 +3216,118 @@ function M.build(input)
     end
   end
 
+  if plan.supervisor and plan.supervisor.reads then
+    local bases = { home }
+    for owner in pairs(other_owner) do
+      bases[#bases + 1] = owner
+    end
+    local globs_at = {}
+    -- the credential paths, also those that do not exist yet. (~/.claude is the agent's own
+    -- throw-away directory in the allowlist view: nothing of the host's can appear there.)
+    for _, base in ipairs(bases) do
+      for _, rel in ipairs(M.HIDDEN) do
+        if not (claude_minimal and rel:find("^/%.claude/")) then
+          rule_hidden[base .. rel] = true
+        end
+      end
+      for _, g in ipairs(M.HIDDEN_GLOBS) do
+        if g:find("*", 1, true) then
+          local dir, pattern = g:match("^(.*)/([^/]+)$")
+          globs_at[#globs_at + 1] = { dir = base .. dir, pattern = pattern }
+        else
+          rule_hidden[base .. g] = true
+        end
+      end
+    end
+    if cargo_home and cargo_home ~= home .. "/.cargo" then
+      rule_hidden[cargo_home .. "/credentials"] = true
+      rule_hidden[cargo_home .. "/credentials.toml"] = true
+    end
+    for _, p in ipairs(policy.hidden or {}) do
+      local rp = resolve_user_path(p, home, project)
+      if rp then
+        rule_hidden[rp] = true
+      end
+    end
+    for _, h in ipairs(plan.hidden) do
+      rule_hidden[h.path] = true
+    end
+    local shown = {}
+    for p in pairs(unhide_used) do
+      shown[#shown + 1] = p
+    end
+    for _, e in ipairs(plan.exceptions) do
+      if e.kind == "unhide" then
+        rule_hidden[e.value] = nil
+        if not unhide_used[e.value] then
+          shown[#shown + 1] = e.value
+        end
+      end
+    end
+    table.sort(shown)
+    local locked, lseen = {}, {}
+    local configs = {}
+    local function lockrule(p)
+      if p and not lseen[p] then
+        lseen[p] = true
+        locked[#locked + 1] = p
+      end
+    end
+    for _, r in ipairs(plan.readonly) do
+      lockrule(r.path)
+    end
+    for _, m in ipairs(plan.masks) do
+      lockrule(m.path)
+    end
+    for _, g in ipairs(plan.guard_files) do
+      lockrule(g.path)
+    end
+    for _, g in ipairs(plan.git_pins) do
+      lockrule(g.src)
+    end
+    for _, g in ipairs(plan.git_configs) do
+      lockrule(g.src)
+      configs[#configs + 1] = g.src
+    end
+    local hidden = sorted_keys(rule_hidden)
+    local secrets
+    if secret_rule then
+      local allow = {}
+      for a in pairs(rel_allow) do
+        allow[#allow + 1] = a
+      end
+      table.sort(allow)
+      secrets = {
+        globs = secret_rule.globs,
+        except = secret_rule.except,
+        dirs = M.PROJECT_SECRET_DIRS,
+        paths = M.PROJECT_SECRET_PATHS,
+        allow = allow,
+        skip = sorted_keys(M.SCAN_SKIP),
+        depth = tonumber(policy.scan_depth) or M.SCAN_DEPTH,
+      }
+    end
+    plan.supervisor.rules = {
+      project = project,
+      since = input.now,
+      secrets = secrets,
+      trees = tree_rule and tree_rule.roots or {},
+      tree = tree_rule and {
+        globs = tree_rule.globs,
+        except = tree_rule.except,
+        dirs = M.TREE_SECRET_DIRS,
+        paths = M.PROJECT_SECRET_PATHS,
+        skip = sorted_keys(M.TREE_SKIP),
+        depth = M.TREE_DEPTH,
+      } or nil,
+      hidden = hidden,
+      globs = globs_at,
+      shown = shown,
+      locked = locked,
+      configs = configs,
+    }
+  end
+
   -- cwd inside the project, else the project
   local ins = cwd == project or project == "/" or cwd:sub(1, #project + 1) == project .. "/"
   plan.chdir = ins and cwd or project
@@ -3459,13 +3549,13 @@ function M.ops(plan)
     add("ide", "this editor's lock file (its port and token), read-only", "--ro-bind", br.lock, br.lock)
     add("ide", "nothing can be added next to it", "--remount-ro", dir)
   end
-  if plan.guard_new then
+  if plan.supervisor then
     add(
       "names",
-      "the program that hands the naming calls to the supervisor outside",
+      "the program that hands the naming and opening calls to the supervisor outside",
       "--ro-bind",
-      plan.guard_new.dir,
-      plan.guard_new.dir
+      plan.supervisor.dir,
+      plan.supervisor.dir
     )
   end
   if plan.net then
@@ -3520,11 +3610,12 @@ function M.argv(plan, gated)
     local n = plan.net
     vim.list_extend(a, { "sh", "-c", M.NET_SCRIPT, "xyno-net", n.nvim, n.dir, tostring(n.port) })
   end
-  -- last before the agent: what it starts is supervised, the gate and the relay are not
-  local g = gated and plan.guard_new
+  -- last before the agent: what it starts is supervised, the gate and the relay are not (the relay
+  -- makes itself untraceable)
+  local g = gated and plan.supervisor
   if g then
     vim.list_extend(a, { g.nvim, "-u", "NONE", "-i", "NONE", "--headless", "-l", g.script })
-    vim.list_extend(a, { "xyno-install", "@xyno-guard-fd@", "--" })
+    vim.list_extend(a, { "xyno-install", "@xyno-guard-fd@", g.reads and "reads" or "names", "--" })
   end
   return vim.list_extend(a, cmd)
 end

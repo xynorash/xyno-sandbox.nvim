@@ -52,23 +52,31 @@ end
 describe("the guard of the project's names", function()
   it("performs every naming call as the kernel would (errno, mode, umask, links, fifos, /proc, /dev)", function()
     local reports = {}
-    for _, on in ipairs({ false, true }) do
-      sb.config.policy = { guard_new = on }
+    local modes = {
+      kernel = { guard_new = false, guard_reads = false },
+      supervised = {},
+      reads = { guard_new = false }, -- only the opens go through the supervisor
+    }
+    for mode, policy in pairs(modes) do
+      sb.config.policy = policy
       local project = H.tmpdir()
       local r = python("conformance.py", project)
       H.eq(0, r.code, r.stderr)
-      reports[on] = vim.split((r.stdout:gsub(vim.pesc(project), "PROJECT")), "\n", { trimempty = true })
+      reports[mode] = vim.split((r.stdout:gsub(vim.pesc(project), "PROJECT")), "\n", { trimempty = true })
     end
-    H.ok(#reports[true] > 80, "the script did not run through")
-    H.eq(#reports[false], #reports[true])
-    local differ = {}
-    for i, line in ipairs(reports[false]) do
-      if reports[true][i] ~= line then
-        differ[#differ + 1] = reports[true][i]
+    for _, mode in ipairs({ "supervised", "reads" }) do
+      H.ok(#reports[mode] > 80, "the script did not run through")
+      H.eq(#reports.kernel, #reports[mode])
+      local differ = {}
+      for i, line in ipairs(reports.kernel) do
+        if reports[mode][i] ~= line then
+          differ[#differ + 1] = line .. "  |  supervisor: " .. reports[mode][i]
+        end
       end
+      -- its arguments are in memory a filter cannot read; programs fall back to openat
+      H.eq(1, #differ, mode .. ": " .. table.concat(differ, "\n"))
+      H.match(differ[1], "supervisor: openat2: ENOSYS", true)
     end
-    -- its arguments are in memory a filter cannot read; programs fall back to openat
-    H.eq({ "openat2: ENOSYS" }, differ)
   end)
 
   it("no protected name can be made in a new directory, by any call, nor by rewriting the path mid-call", function()
@@ -150,7 +158,10 @@ describe("the guard of the project's names", function()
   it("if the supervisor dies, nothing can be named any more", function()
     local project = H.tmpdir()
     local n = tostring(uv.os_getpid()) .. "7712"
-    local script = "sleep 5; mkdir after && echo MADE; echo done"
+    -- (echo is the shell's own: it needs no library to be opened, which would fail too)
+    local script =
+      "sleep 5; mkdir after && echo MADE; echo x > after2 && echo MADE; read y < before && echo READ; echo done"
+    vim.fn.writefile({ "there" }, project .. "/before")
     local argv, h = wrapped({ "sh", "-c", script, "marker-" .. n }, project, H.tmpdir())
     local job = vim.system(argv, { cwd = project, text = true })
     -- the supervisor: the child of the holder that is neither bwrap nor the holder itself
@@ -186,6 +197,9 @@ describe("the guard of the project's names", function()
     local r = job:wait(60000)
     h.release()
     H.no_match(r.stdout, "MADE", true)
+    H.no_match(r.stdout, "READ", true)
+    H.eq(nil, uv.fs_stat(project .. "/after"))
+    H.eq(nil, uv.fs_stat(project .. "/after2"))
     H.match(r.stderr, "Function not implemented", true)
     H.match(r.stdout, "done", true)
   end)

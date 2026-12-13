@@ -222,10 +222,16 @@ function M.lines(plan, ctx)
       )
     end
   end
-  if plan.guard_new then
+  local guard = plan.supervisor
+  if guard and guard.names then
     add("")
     add("New names that act outside the sandbox (.git, .envrc, .cargo ...) cannot be created anywhere in the project")
     add("  during the run: every system call that names a file is performed by a supervisor outside (seccomp).")
+  end
+  if guard and guard.reads then
+    add("")
+    add("Every open is checked by the same supervisor: a hidden or locked file that a program outside replaces during")
+    add("  the run stays hidden or locked, and so does a new file with a secret name.")
   end
   op_section("Name guard", "names")
   op_section("Other mounts", "ephemeral")

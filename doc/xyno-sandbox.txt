@@ -137,6 +137,11 @@ policy                  table, default {}
                    the project during the run (every naming system call is
                    performed by a supervisor outside, seccomp; Linux 5.9+,
                    x86_64 or aarch64). README "New names during the run"
+      guard_reads  true (default): the same supervisor checks every open, so
+                   that a hidden or locked file which a program outside replaces
+                   (atomic save) stays hidden or locked, as does a new file
+                   with a secret name; false: the mounts only. README "A file
+                   replaced on the host during the run"
       content_scan true (default): scan project files for known token formats
                    (cloud/forge tokens, private keys) and hide files that have one
       tree_secrets true (default): hide secret names (.ssh, .npmrc, credentials,

@@ -129,6 +129,10 @@ end
 ---   guard_new   = true                   refuse, during the run, to create .git, .envrc, .cargo ... anywhere in the
 ---                                        project (fsguard.lua: every naming system call goes through a supervisor);
 ---                                        false: only the end-of-run check moves them away
+---   guard_reads = true                   check every open for reading in the sandbox against the hidden and locked paths
+---                                        and the secret names (the same supervisor), so that a file a program outside
+---                                        replaces during the run stays hidden; false: the mounts alone, which the kernel
+---                                        drops when the file under them is replaced
 ---   symlinks    = "warn"                 "warn" (list them in the preview) | "refuse" (do not start when a
 ---                                        symlink leaves the project and its target is readable)
 --- }
@@ -198,6 +202,7 @@ function M.validate_opts(opts)
         content_scan = true,
         tree_secrets = true,
         guard_new = true,
+        guard_reads = true,
       }
       for _, k in ipairs(POLICY_LISTS) do
         pknown[k] = true
@@ -267,6 +272,9 @@ function M.validate_opts(opts)
       end
       if p.guard_new ~= nil and type(p.guard_new) ~= "boolean" then
         errs[#errs + 1] = "policy.guard_new must be a boolean"
+      end
+      if p.guard_reads ~= nil and type(p.guard_reads) ~= "boolean" then
+        errs[#errs + 1] = "policy.guard_reads must be a boolean"
       end
       if p.symlinks ~= nil and p.symlinks ~= "warn" and p.symlinks ~= "refuse" then
         errs[#errs + 1] = 'policy.symlinks must be "warn" or "refuse"'
@@ -511,6 +519,8 @@ function M.plan(cmd, project, tmp_dir, opts)
     exceptions = excs,
     nvim = vim.v.progpath,
     state_dir = store.dir(),
+    now = os.time(),
+    supervisor_supported = require("xyno_sandbox.fsguard").supported,
     bridge = opts.bridge,
   })
 end
@@ -531,18 +541,25 @@ end
 local GUARD_SOURCE = source("fsguard.lua") -- (also what is copied into a sandbox)
 local LIFELINE_SOURCE = (function()
   local text = source("lifeline.lua")
-  -- the supervisor's code travels with the lifeline's, in the same sealed memory file
-  return text and GUARD_SOURCE and ("XYNO_FSGUARD = (function() " .. GUARD_SOURCE .. "\nend)()\n" .. text)
+  -- the supervisor's code (with its rules and the git config sanitizer) travels with the lifeline's, in
+  -- the same sealed memory file
+  local parts = {}
+  for _, m in ipairs({ { "XYNO_RULES", "rules.lua" }, { "XYNO_SANITIZE", "sanitize.lua" } }) do
+    local code = source(m[2])
+    parts[#parts + 1] = code and (m[1] .. " = (function() " .. code .. "\nend)()\n")
+  end
+  return text
+    and GUARD_SOURCE
+    and #parts == 2
+    and (table.concat(parts) .. "XYNO_FSGUARD = (function() " .. GUARD_SOURCE .. "\nend)()\n" .. text)
 end)()
 
-local lifeline_file -- /proc/<this Neovim>/fd/<n>
---- The path of the sealed memory file that holds the lifeline (made at the first use). nil, why.
-local function lifeline_path()
-  if lifeline_file then
-    return lifeline_file
-  end
-  if not LIFELINE_SOURCE then
-    return nil, "lifeline.lua could not be read when the plugin was loaded"
+local sealed_files = {} -- content hash -> /proc/<this Neovim>/fd/<n>
+--- The path of a sealed memory file that holds `text` (made at the first use). nil, why.
+local function sealed(text)
+  local key = vim.fn.sha256(text)
+  if sealed_files[key] then
+    return sealed_files[key]
   end
   local ffi = require("ffi")
   -- (under names of our own: another plugin may have declared these already)
@@ -561,8 +578,8 @@ local function lifeline_path()
     return nil, "memfd_create failed (errno " .. ffi.errno() .. ")"
   end
   local at = 0
-  while at < #LIFELINE_SOURCE do
-    local rest = LIFELINE_SOURCE:sub(at + 1)
+  while at < #text do
+    local rest = text:sub(at + 1)
     local n = tonumber(C.xyno_write(fd, rest, #rest))
     if n <= 0 then
       C.xyno_close(fd)
@@ -575,8 +592,16 @@ local function lifeline_path()
     C.xyno_close(fd)
     return nil, "the memory file of the lifeline could not be sealed"
   end
-  lifeline_file = ("/proc/%d/fd/%d"):format(vim.uv.os_getpid(), fd)
-  return lifeline_file
+  sealed_files[key] = ("/proc/%d/fd/%d"):format(vim.uv.os_getpid(), fd)
+  return sealed_files[key]
+end
+
+--- The path of the sealed memory file that holds the lifeline. nil, why.
+local function lifeline_path()
+  if not LIFELINE_SOURCE then
+    return nil, "lifeline.lua could not be read when the plugin was loaded"
+  end
+  return sealed(LIFELINE_SOURCE)
 end
 
 local owner_start -- this Neovim's start time: with the pid, it names this process and no later one
@@ -670,9 +695,19 @@ function M.argv(plan)
   local keep = M.front_perl and { M.front_perl, "-t", "-X", "-e", M.FRONT_PERL, "--" } or {}
   vim.list_extend(keep, { vim.v.progpath, "-u", "NONE", "-i", "NONE", "--headless" })
   vim.list_extend(keep, { "--cmd", "lua " .. LOADER:format(assert(lifeline_path())) })
-  local guard_new = plan.guard_new and vim.json.encode({ project = plan.project, names = plan_mod.GUARDED_NAMES })
-    or "-"
-  vim.list_extend(keep, { "-l", "/dev/null", pid, start, "@xyno-front-pid@", guard_new, "--" })
+  -- what the supervisor guards, in a memory file nothing can change (too long for an argument)
+  local guard = "-"
+  local s = plan.supervisor
+  if s then
+    guard = assert(sealed(vim.json.encode({
+      project = plan.project,
+      names = s.names and plan_mod.GUARDED_NAMES or nil,
+      rules = s.rules,
+      empty_file = s.empty_file,
+      empty_dir = s.empty_dir,
+    })))
+  end
+  vim.list_extend(keep, { "-l", "/dev/null", pid, start, "@xyno-front-pid@", guard, "--" })
   for i, v in ipairs(keep) do
     table.insert(a, at + i - 1, v)
   end
@@ -1058,12 +1093,16 @@ local function prepare(plan)
       vim.uv.fs_chmod(g.copy, tonumber("600", 8))
     end
   end
-  if plan.guard_new then
-    vim.fn.mkdir(plan.guard_new.dir, "p", tonumber("700", 8))
-    temp[#temp + 1] = plan.guard_new.dir
-    local out = assert(io.open(plan.guard_new.script, "wb"))
+  if plan.supervisor then
+    local s = plan.supervisor
+    vim.fn.mkdir(s.dir, "p", tonumber("700", 8))
+    temp[#temp + 1] = s.dir
+    local out = assert(io.open(s.script, "wb"))
     out:write(GUARD_SOURCE)
     out:close()
+    -- what a secret or locked path shows once its mount is gone
+    vim.fn.writefile({}, s.empty_file)
+    vim.fn.mkdir(s.empty_dir, "p", tonumber("700", 8))
   end
   for _, g in ipairs(plan.needs.git_pins or {}) do
     local out = assert(io.open(g.copy, "wb"))
@@ -1306,6 +1345,25 @@ local function real_path(path)
   end
 end
 
+local bridge_rules = setmetatable({}, { __mode = "k" }) -- plan -> its rules, resolved
+
+--- Is `real` a secret by the rules the supervisor applies during the run? (A file a program created
+--- after the launch has no mount. What the agent made itself cannot be told apart here: refused too.)
+local function secret_by_name(plan, real)
+  local spec = plan.supervisor and plan.supervisor.rules
+  if not spec then
+    return false
+  end
+  local r = bridge_rules[plan]
+  if not r then
+    local rules = require("xyno_sandbox.rules")
+    r = rules.new(rules.canonical(spec, vim.uv.fs_realpath))
+    bridge_rules[plan] = r
+  end
+  local st = vim.uv.fs_stat(real)
+  return r.secret(real, st ~= nil and st.type == "directory", st and st.ctime.sec) ~= nil
+end
+
 --- What the sandbox of `plan` gets when it opens `path` itself: the real path and "rw" or "ro"; nil
 --- when it cannot read the file (hidden, not mounted, another view). Computed from the very mounts of
 --- the command line, in the order bwrap applies them. An editor integration that shows files to the
@@ -1334,7 +1392,7 @@ function M.sees(plan, path)
       end
     end
   end
-  if not state then
+  if not state or secret_by_name(plan, real) then
     return nil
   end
   return real, state

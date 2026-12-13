@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Security: a file replaced on the host stays hidden; two ways out of the supervisor closed
+
+- A hidden or locked file that a program outside renamed a new file over (an atomic save) lost its mount and was readable (or writable) in the running sandbox. The supervisor now performs every open (but `O_PATH`), `unlink`, `rmdir` and `truncate`, judges the object it reached by its path (`lua/xyno_sandbox/rules.lua`) and opens that same object. New files with secret names are hidden too; what the agent created stays its own. `policy.guard_reads` (default true). Specs: `tests/replaced_spec.lua` with `tests/guard/reader.py` and `tricks.py`; the control run with `guard_reads = false` sees the leak.
+- The supervisor opened `/proc/1/mem` read-write for `open(..., O_CREAT)`: bwrap's pid 1 has no filter, so this was a way out of the name guard. Nothing traced is opened for a process without the filter any more, and `ptrace`, `process_vm_readv/writev` and `pidfd_open` of pid 1 are refused (with Yama's `ptrace_scope` 0 the agent could otherwise attach to it directly).
+- The network relay had no filter and could be traced by the agent (its parent): it is now not dumpable.
+
 ### A new `.git` (or `.envrc`, `.cargo`, ...) cannot be made during the run
 
 - `lua/xyno_sandbox/fsguard.lua`, `policy.guard_new` (default true): a seccomp filter hands every naming system call to a supervisor outside, which performs it itself, in the sandbox's mount namespace, from a private copy of the arguments, and refuses the protected names inside the project. Nothing is ever "continued", so rewriting the path mid-call changes nothing (specced with a second thread doing exactly that). The former expected failure ("a .git the agent creates itself in a NEW deep directory") is a passing spec.
