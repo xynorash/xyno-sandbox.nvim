@@ -280,7 +280,15 @@ local function take_signals()
       io.stderr:write(said)
     end,
   })
-  vim.wait(1)
+  -- until the loop has polled: a check handle runs after the poll that reads the signals
+  local polled, check = false, vim.uv.new_check()
+  check:start(function()
+    polled = true
+  end)
+  vim.wait(1000, function()
+    return polled
+  end, 1)
+  check:close()
   vim.api.nvim_del_autocmd(leaving)
   io.stderr:write(restore())
   return ending
