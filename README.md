@@ -302,6 +302,8 @@ What it costs and changes, measured (Linux 7.3, x86_64):
 
 ## Residual risks
 
+**A hidden file replaced on the host during a run is no longer hidden.** It is covered by a mount; when a program outside the sandbox renames a new file over it (atomic save: many editors and tools), the kernel drops that mount in the sandbox and the new file is readable there. Reproduced: a hidden `.env` reads empty, is replaced on the host, and then reads with the new contents. Do not edit secrets in a project while an agent runs on it. Closing this needs every open for reading to be mediated, which this plugin does not do.
+
 The filesystem outside `$HOME` is a read-only view of the whole machine (`/usr`, `/etc`, `/var`, `/opt`, other users' readable files), `$HOME` is an allowlist (default) or a denylist, and network egress is limited to a hostname allowlist. It is not a security boundary against a determined attacker.
 
 - the agent's credential file under its config directory in `$HOME` must stay readable (it is bound read-only, so a token refresh inside the sandbox is not saved), so an agent can read that token.

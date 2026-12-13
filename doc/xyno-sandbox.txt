@@ -327,6 +327,8 @@ hostname allowlist.
     launch (any wrap()) removes them.
     Symlinks out of the project are listed, not blocked (unless
     policy.symlinks = "refuse").
+  - a hidden file that something outside the sandbox replaces during a run
+    (atomic save) is readable inside from then on.
   - with network = "open", loopback services and abstract sockets are reachable.
   - cargo's `registry/src` and `git` are writable.
   - a nested `.git` deeper than 8 levels (policy.scan_depth) is not locked.
