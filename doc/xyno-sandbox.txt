@@ -209,6 +209,8 @@ require("xyno_sandbox").wrap({cmd}, {project}, {tmp_dir})
     for (a session's git worktree of it): that project's remembered approvals
     apply, approvals decided in the preview of this launch are remembered for
     it, and preview = "once" counts once for all such directories of it.
+    The agent also gets that project's record in `~/.claude.json` and its
+    memory, read-only.
     `bridge` lets a sandbox with the filtered network reach exactly that port of
     your loopback (through a forwarder with a fixed destination) and read
     that lock file, <config>/ide/<port>.lock. A bridge is a way out of the

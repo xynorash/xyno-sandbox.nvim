@@ -4,7 +4,7 @@
 
 ### A session's worktree stands for its project
 
-- `opts.identity` of `plan()`, `wrap()` and `confirm()`: a launch in another directory of a project (a git worktree made for one agent) gets the project's remembered approvals, remembers the preview's approvals for the project, and with `preview = "once"` is shown once per project instead of once per worktree.
+- `opts.identity` of `plan()`, `wrap()` and `confirm()`: a launch in another directory of a project (a git worktree made for one agent) gets the project's remembered approvals, remembers the preview's approvals for the project, and with `preview = "once"` is shown once per project instead of once per worktree. The private copy of `~/.claude.json` keeps the project's record too (without it claude asked its folder-trust question in every new worktree), and the project's agent memory is shown read-only (not its transcripts).
 
 ### A new `.git` (or `.envrc`, `.cargo`, ...) cannot be made during the run
 

@@ -519,6 +519,7 @@ function M.plan(cmd, project, tmp_dir, opts)
     nvim = vim.v.progpath,
     state_dir = store.dir(),
     bridge = opts.bridge,
+    identity = opts.identity,
   })
 end
 
@@ -1009,7 +1010,7 @@ end
 --- sandbox gets holds the current project's entry only. A file that does not parse is not shared at
 --- all (the agent then starts from a fresh config). The copy is private (0600).
 --- @return boolean
-function M.write_scrubbed_claude_json(src, dest, project)
+function M.write_scrubbed_claude_json(src, dest, project, identity)
   local f = io.open(src, "rb")
   if not f then
     return false
@@ -1020,7 +1021,12 @@ function M.write_scrubbed_claude_json(src, dest, project)
   if not ok or type(data) ~= "table" or vim.islist(data) and #data > 0 then
     return false -- (a list, a number, null: not a config; the agent starts from a fresh one)
   end
-  data = require("xyno_sandbox.sanitize").claude_json(data, { project, vim.uv.fs_realpath(project) })
+  -- the record of the project the directory stands for too: its trust answer holds for its worktrees
+  local keys = { project, vim.uv.fs_realpath(project) }
+  if identity then
+    keys[#keys + 1], keys[#keys + 2] = identity, vim.uv.fs_realpath(identity)
+  end
+  data = require("xyno_sandbox.sanitize").claude_json(data, keys)
   local out = assert(vim.uv.fs_open(dest, "w", tonumber("600", 8)))
   vim.uv.fs_write(out, vim.json.encode(data))
   vim.uv.fs_close(out)
@@ -1040,7 +1046,7 @@ local function prepare(plan)
   if plan.claude_json then
     -- a private COPY: it works, but nothing the sandbox writes reaches the real file
     local c = plan.claude_json
-    local ok = M.write_scrubbed_claude_json(c.src, c.copy, c.project)
+    local ok = M.write_scrubbed_claude_json(c.src, c.copy, c.project, c.identity)
     if ok then
       temp[#temp + 1] = c.copy
     else

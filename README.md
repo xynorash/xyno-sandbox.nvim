@@ -249,7 +249,7 @@ end
 vim.system(wrapped, { cwd = project_root }, function() vim.schedule(handle.release) end)
 ```
 
-**A directory that stands for another project** (a git worktree an integration made for one agent): pass `identity = project_root` in the options of `confirm()` and `wrap()` (and `plan()`). The project's remembered approvals apply there, an approval decided in that launch's preview is remembered for the project (not for a directory that is deleted later), and `preview = "once"` shows the first such launch of the project once, not one per worktree.
+**A directory that stands for another project** (a git worktree an integration made for one agent): pass `identity = project_root` in the options of `confirm()` and `wrap()` (and `plan()`). The project's remembered approvals apply there, an approval decided in that launch's preview is remembered for the project (not for a directory that is deleted later), and `preview = "once"` shows the first such launch of the project once, not one per worktree. The agent's private `~/.claude.json` copy keeps the project's record (claude's folder trust then holds in the worktree, as it does outside the sandbox) and reads the project's agent memory, read-only; the project's transcripts stay hidden.
 
 ### Editor integrations (an IDE server in your Neovim)
 

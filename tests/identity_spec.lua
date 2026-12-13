@@ -101,4 +101,61 @@ describe("identity", function()
     sb.confirm({ "true" }, project, tmp, function() end)
     H.eq(2, #shown)
   end)
+
+  it("inside, the agent finds the project's trust answer and reads its memory, not its transcripts", function()
+    need_bwrap()
+    local uv = vim.uv
+    vim.fn.mkdir(uv.os_homedir() .. "/.cache", "p")
+    local home = uv.fs_realpath(assert(uv.fs_mkdtemp(uv.os_homedir() .. "/.cache/xyno-identity-spec-XXXXXX")))
+    H._dirs[#H._dirs + 1] = home
+    local function write(path, text)
+      vim.fn.mkdir(vim.fs.dirname(path), "p")
+      local f = assert(io.open(path, "wb"))
+      f:write(text)
+      f:close()
+    end
+    local main, worktree = home .. "/proj", home .. "/worktrees/one"
+    vim.fn.mkdir(main, "p")
+    vim.fn.mkdir(worktree, "p")
+    local function slug(p)
+      return (p:gsub("[^%w]", "-"))
+    end
+    write(home .. "/.claude/projects/" .. slug(main) .. "/memory/MEMORY.md", "PROJECT-MEMORY\n")
+    write(home .. "/.claude/projects/" .. slug(main) .. "/old.jsonl", "OLD-TRANSCRIPT\n")
+    write(
+      home .. "/.claude.json",
+      vim.json.encode({
+        projects = {
+          [main] = { hasTrustDialogAccepted = true },
+          [home .. "/another"] = { hasTrustDialogAccepted = true },
+        },
+      })
+    )
+    local old = uv.os_getenv("HOME")
+    uv.os_setenv("HOME", home)
+    package.loaded["xyno_sandbox"] = nil
+    local m = require("xyno_sandbox")
+    uv.os_setenv("HOME", old)
+    package.loaded["xyno_sandbox"] = sb
+    uv.os_setenv("HOME", home)
+    local sh = table.concat({
+      "cat '" .. home .. "/.claude.json'",
+      "echo",
+      "cat '" .. home .. "/.claude/projects/" .. slug(main) .. "/memory/MEMORY.md'",
+      "cat '" .. home .. "/.claude/projects/" .. slug(main) .. "/old.jsonl' || echo NO-TRANSCRIPT",
+      "echo x > '" .. home .. "/.claude/projects/" .. slug(main) .. "/memory/MEMORY.md' || echo READ-ONLY",
+    }, "; ")
+    local argv, err, handle = m.wrap({ "sh", "-c", sh }, worktree, H.tmpdir(), { identity = main })
+    uv.os_setenv("HOME", old)
+    H.ok(argv, tostring(err))
+    local r = vim.system(argv, { cwd = worktree, text = true }):wait(30000)
+    handle.release()
+    local out = r.stdout .. r.stderr
+    H.match(out, "PROJECT-MEMORY", true)
+    H.match(out, "NO-TRANSCRIPT", true)
+    H.match(out, "READ-ONLY", true)
+    local json = vim.json.decode((r.stdout:match("^[^\n]*")))
+    H.eq(true, json.projects[main] and json.projects[main].hasTrustDialogAccepted)
+    H.eq(nil, json.projects[home .. "/another"], "other projects are still dropped")
+  end)
 end)

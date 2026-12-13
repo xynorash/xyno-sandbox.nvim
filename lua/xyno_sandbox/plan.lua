@@ -2538,10 +2538,20 @@ function M.build(input)
     end
   end
 
+  -- the directory stands for another project (a session's git worktree of it): the agent reads that
+  -- project's memory as a session in the project would, read-only; not its transcripts
+  local identity = type(input.identity) == "string" and input.identity ~= project and input.identity or nil
+  if identity and claude_minimal then
+    local mem = home .. "/.claude/projects/" .. claude_project_name(identity) .. "/memory"
+    if exists(mem) then
+      plan.claude.shared[#plan.claude.shared + 1] = { path = mem, why = "the project's agent memory" }
+    end
+  end
+
   -- ~/.claude.json: a private copy
   local cj = home .. "/.claude.json"
   if exists(cj) and aux.claude_json then
-    plan.claude_json = { src = cj, copy = aux.claude_json, project = project }
+    plan.claude_json = { src = cj, copy = aux.claude_json, project = project, identity = identity }
     plan.needs.claude_json = plan.claude_json
   end
 
