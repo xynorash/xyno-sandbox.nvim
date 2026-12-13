@@ -34,9 +34,15 @@ local function write(path, text)
   f:close()
 end
 
+-- the fake $HOME is shared by every spec file of a run: what was there is put back
 local made = {}
+local function remember(path)
+  if made[path] == nil then
+    made[path] = read(path) or false
+  end
+end
 local function home_file(path, text)
-  made[#made + 1] = path
+  remember(path)
   write(path, text)
 end
 
@@ -106,8 +112,12 @@ before_each(fresh)
 after_each(function()
   sb.config = vim.deepcopy(saved)
   store.dir_override = nil
-  for _, p in ipairs(made) do
-    uv.fs_unlink(p)
+  for p, before in pairs(made) do
+    if before then
+      write(p, before)
+    else
+      uv.fs_unlink(p)
+    end
   end
   made = {}
   for _, d in ipairs({ "commands", "skills", "plugins", "projects/-other-project" }) do
@@ -284,6 +294,7 @@ describe("the user's Claude configuration in the sandbox", function()
 
   it("keeps trust also for a user without any ~/.claude.json", function()
     local project = H.tmpdir()
+    remember(HOME .. "/.claude.json")
     uv.fs_unlink(HOME .. "/.claude.json")
     H.eq(false, claude(project).trusted_at_start)
     H.eq(true, claude(project).trusted_at_start)

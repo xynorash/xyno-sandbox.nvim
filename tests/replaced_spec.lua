@@ -15,8 +15,20 @@ end
 
 local HOME = vim.env.HOME
 local saved = vim.deepcopy(sb.config)
+-- the fake $HOME is shared by every spec file of a run: what a spec replaces there is put back
+local made = {}
 after_each(function()
   sb.config = vim.deepcopy(saved)
+  for path, before in pairs(made) do
+    if before then
+      local f = assert(io.open(path, "wb"))
+      f:write(before)
+      f:close()
+    else
+      uv.fs_unlink(path)
+    end
+  end
+  made = {}
 end)
 
 local function read(path)
@@ -28,7 +40,14 @@ local function read(path)
   return t
 end
 
+local function keep(path)
+  if vim.startswith(path, HOME .. "/") and made[path] == nil then
+    made[path] = read(path) or false
+  end
+end
+
 local function write(path, text)
+  keep(path)
   vim.fn.mkdir(vim.fs.dirname(path), "p")
   local f = assert(io.open(path, "wb"))
   f:write(text)
@@ -93,6 +112,9 @@ end
 
 --- The host keeps replacing `paths` for a while, in every way.
 local function churn(paths, rounds)
+  for _, p in ipairs(paths) do
+    keep(p)
+  end
   for i = 1, rounds or 40 do
     for _, p in ipairs(paths) do
       local text = "TOPSECRET round " .. i .. "\n"
@@ -201,8 +223,6 @@ describe("a hidden file that the host replaces during the run", function()
       no_leaks(report, 100)
     end)
     vim.fn.delete(tools, "rf")
-    vim.fn.delete(cargo .. "/credentials", "")
-    vim.fn.delete(cargo .. "/credentials.toml", "")
     H.ok(ok, err)
   end)
 
@@ -222,10 +242,6 @@ describe("a hidden file that the host replaces during the run", function()
       churn(paths, 30)
     end)
     no_leaks(report, 100)
-    for _, p in ipairs({ ".netrc", ".git-credentials", ".xy_history" }) do
-      vim.fn.delete(HOME .. "/" .. p, "")
-    end
-    vim.fn.delete(HOME .. "/.aws", "rf")
   end)
 
   it("a git config rewritten on the host is still read without its credentials", function()
