@@ -324,7 +324,7 @@ A mount sits on a directory entry. When a program outside the sandbox renames a 
 - What the agent creates itself is its own, also with a secret name: `cp .env.example .env`, a generated `server.key`, a `.secrets/` directory work as without the sandbox, until a program outside replaces them.
 - The only processes of the sandbox without the filter are bwrap's pid 1 (nothing can be aimed at it: `ptrace`, `process_vm_readv/writev` and `pidfd_open` of pid 1 are refused, its memory is never opened) and the network relay (not dumpable).
 
-Cost, measured on a loaded 16-core machine with the runs niced: an open takes about 50 to 100 µs instead of a few; a `grep -r` over 10000 files took 1.0 s instead of 0.1 s; a clean `cargo build` with dependencies took 12.0 to 12.2 s against 10.9 to 12.0 s. The supervisor is one process, so programs that open many files in parallel wait for each other. `policy = { guard_reads = false }` turns it off: only the mounts remain, and a replaced hidden file is then readable.
+Cost, measured on a loaded 16-core machine with the runs niced: an open takes about 50 µs instead of 4; a `grep -r` over 10000 small files took 0.7 s instead of 0.1 s; a clean `cargo build` with dependencies took 10.4 and 10.9 s against 10.2 and 10.8 s. The supervisor is one process, so programs that open many files in parallel wait for each other. `policy = { guard_reads = false }` turns it off: only the mounts remain, and a replaced hidden file is then readable.
 
 What it cannot do:
 
