@@ -305,12 +305,19 @@ describe("wrapped command layout", function()
       "/tmp",
     }
     H.eq(prefix, vim.list_slice(a, 1, #prefix))
-    -- filtered network (the default): the command runs behind the relay launcher
+    -- filtered network (the default): the command runs behind the lifeline's gate, then the relay
+    -- launcher
     local n = #a
-    local c = find_seq(a, "--chdir", cwd, "--", "sh", "-c")
-    H.ok(c, "--chdir <cwd> -- sh -c <relay launcher>")
+    local c = find_seq(a, "--chdir", cwd, "--", "/bin/sh", "-c")
+    H.ok(c, "--chdir <cwd> -- /bin/sh -c <gate>")
     H.eq({ "echo", "hi there" }, vim.list_slice(a, n - 1, n))
-    H.eq("xyno-net", a[c + 6])
+    local P = require("xyno_sandbox.plan")
+    H.eq(
+      { P.GATE_SCRIPT, "xyno-gate", "@xyno-gate-fd@", "/proc/1/status", "/proc/self/status", "sh", "-c", P.NET_SCRIPT },
+      vim.list_slice(a, c + 5, c + 12)
+    )
+    H.eq("xyno-net", a[c + 13])
+    H.ok(find_seq(a, "--seccomp", "@xyno-filter-fd@", "--chdir"), "the program pid 1 applies once armed")
   end)
 
   it(

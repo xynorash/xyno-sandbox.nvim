@@ -3205,6 +3205,36 @@ while [ ! -e "$r" ]; do
 done
 exec "$@"]]
 
+-- The first thing that runs inside a sandbox the lifeline keeps: nothing of the agent starts before
+-- the sandbox ends by itself when its two keepers are gone. It is /bin/sh, not the first `sh` of $PATH:
+-- that could be a file an earlier run left in a writable directory, and would not keep the gate.
+--   $1 the descriptor of a pipe only the lifeline's holder reads, $2 pid 1's status, $3 our own.
+-- pid 1 applies the sandbox's seccomp program (one that allows everything) right after it armed
+-- --die-with-parent, so its filter count reaching ours means it is armed. The outer bwrap armed before
+-- it let the sandbox continue. If the write then succeeds, the holder is alive, and its death (with
+-- the whole lifeline's) is from now on the end of the sandbox, by the kernel. If not, nothing starts.
+M.GATE_SCRIPT = [[xy_count() {
+  xy_n=
+  { while read -r xy_k xy_v xy_rest; do
+    case $xy_k in Seccomp:|Seccomp_filters:) xy_n=$xy_v ;; esac
+  done < "$1"; } 2>/dev/null
+}
+xy_count "$3"
+xy_own=$xy_n
+xy_i=0
+while xy_count "$2"; [ "${xy_n:-0}" -lt "${xy_own:-0}" ]; do
+  xy_i=$((xy_i+1))
+  if [ "$xy_i" -gt 1000 ]; then
+    echo "xyno-sandbox: the sandbox's first process did not come up, the agent is NOT started" >&2
+    exit 125
+  fi
+  command -p sleep 0.01
+done
+eval "printf x >&$1" 2>/dev/null || exit 125
+eval "exec $1>&-"
+shift 3
+exec "$@"]]
+
 --- bwrap flags of the isolation, without any path (also what the readiness probe runs).
 function M.probe_argv(net, bwrap)
   local a = { bwrap or "bwrap" }
@@ -3381,7 +3411,7 @@ end
 --- never exist in any process of the sandbox, not even in bwrap's own (/proc/1/environ).
 --- @param plan table
 --- @return string[]
-function M.argv(plan)
+function M.argv(plan, gated)
   assert(plan.mode == "bwrap", "plan.argv: not a bwrap plan")
   assert(plan.empty_file or (#plan.guard_files == 0 and not plan.needs.empty_file), "plan.argv: aux.empty is missing")
   -- `env -i` starts bwrap with NO $PATH: env then searches libc's default path only, so the bwrap that
@@ -3395,7 +3425,14 @@ function M.argv(plan)
     vim.list_extend(a, op.args)
   end
   local cmd = plan.agent.cmd
+  -- the lifeline puts the two descriptor numbers in (lifeline.lua)
+  if gated then
+    vim.list_extend(a, { "--seccomp", "@xyno-filter-fd@" })
+  end
   vim.list_extend(a, { "--chdir", plan.chdir, "--" })
+  if gated then
+    vim.list_extend(a, { "/bin/sh", "-c", M.GATE_SCRIPT, "xyno-gate", "@xyno-gate-fd@", "/proc/1/status", "/proc/self/status" })
+  end
   if plan.net then
     local n = plan.net
     vim.list_extend(a, { "sh", "-c", M.NET_SCRIPT, "xyno-net", n.nvim, n.dir, tostring(n.port) })
