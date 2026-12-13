@@ -28,13 +28,14 @@ end
 --- @param decision "approved"|"refused"
 --- @param exc { kind: string, value: string }
 --- @param scope? "once"|"project"  default "once"
+--- @param remember? string  the project a "project" approval is remembered for (default: `project`)
 --- @return table? exception  the exception to apply (approved and valid), else nil
 --- @return string? reason    why an approval was turned into a refusal
-function M.decide(project, decision, exc, scope)
+function M.decide(project, decision, exc, scope, remember)
   assert(decision == "approved" or decision == "refused", "decision must be approved or refused")
   scope = scope == "project" and "project" or "once"
   local value = normalize(exc.kind, exc.value)
-  local entry = { project = project, kind = exc.kind, value = value, decision = decision, scope = scope }
+  local entry = { project = remember or project, kind = exc.kind, value = value, decision = decision, scope = scope }
   if decision == "refused" then
     store.log(entry)
     return nil
@@ -49,7 +50,7 @@ function M.decide(project, decision, exc, scope)
     return nil, why
   end
   if scope == "project" then
-    store.remember(project, exc.kind, value)
+    store.remember(remember or project, exc.kind, value)
   end
   store.log(entry)
   return { kind = exc.kind, value = value, scope = scope }

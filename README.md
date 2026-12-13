@@ -249,6 +249,8 @@ end
 vim.system(wrapped, { cwd = project_root }, function() vim.schedule(handle.release) end)
 ```
 
+**A directory that stands for another project** (a git worktree an integration made for one agent): pass `identity = project_root` in the options of `confirm()` and `wrap()` (and `plan()`). The project's remembered approvals apply there, an approval decided in that launch's preview is remembered for the project (not for a directory that is deleted later), and `preview = "once"` shows the first such launch of the project once, not one per worktree.
+
 ### Editor integrations (an IDE server in your Neovim)
 
 An agent CLI that talks to the editor (claude's IDE integration, for example) needs one port of your loopback and the lock file that holds the port's token. A sandbox with the filtered network has neither: its loopback is its own. `bridge` gives it exactly those two:

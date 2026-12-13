@@ -360,7 +360,7 @@ end
 --- @param plan table the plan being shown
 --- @param project string
 --- @param done fun(exception?: table)  called with the exception to add for this launch (scope "once"), or nil
-function M.pick_exception(plan, project, done)
+function M.pick_exception(plan, project, done, remember)
   local ex = require("xyno_sandbox.exceptions")
   local home = plan.home or vim.uv.os_homedir()
   local cands = {}
@@ -397,14 +397,20 @@ function M.pick_exception(plan, project, done)
         { prompt = "Exception: " .. what .. " (project " .. short(project, home) .. ")" },
         function(_, idx)
           if idx == 1 or idx == 2 then
-            local e, why =
-              ex.decide(project, "approved", { kind = c.kind, value = value }, idx == 2 and "project" or "once")
+            local e, why = ex.decide(
+              project,
+              "approved",
+              { kind = c.kind, value = value },
+              idx == 2 and "project" or "once",
+              remember
+            )
             if not e and why then
               vim.notify("xyno-sandbox: refused: " .. why, vim.log.levels.WARN)
             end
-            return done(e and idx == 1 and e or nil)
+            -- remembered under another project's name: still applied to this launch
+            return done(e and (idx == 1 or remember ~= nil) and e or nil)
           end
-          ex.decide(project, "refused", { kind = c.kind, value = value })
+          ex.decide(project, "refused", { kind = c.kind, value = value }, nil, remember)
           return done(nil)
         end
       )
@@ -423,6 +429,7 @@ end
 --- @class xyno_sandbox.ShowOpts
 --- @field build fun(once: table[]): table?
 --- @field project string
+--- @field identity? string  decisions are remembered for this project instead
 --- @field confirm? boolean
 --- @field full? boolean
 --- @field status? fun(): table
@@ -489,7 +496,7 @@ function M.show(opts)
       if vim.api.nvim_win_is_valid(win) then
         vim.api.nvim_set_current_win(win)
       end
-    end)
+    end, opts.identity)
   end)
   vim.api.nvim_create_autocmd("BufWipeout", {
     buffer = buf,

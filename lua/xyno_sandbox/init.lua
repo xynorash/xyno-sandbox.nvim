@@ -484,9 +484,16 @@ function M.plan(cmd, project, tmp_dir, opts)
       network = "open",
     }
   end
+  -- what was approved for the project, and for the one it stands for (opts.identity)
   local excs = {}
-  for _, a in ipairs(store.approvals(project)) do
-    excs[#excs + 1] = { kind = a.kind, value = a.value, scope = "project", id = a.id }
+  local keys = { project }
+  if opts.identity and opts.identity ~= project then
+    keys[2] = opts.identity
+  end
+  for _, key in ipairs(keys) do
+    for _, a in ipairs(store.approvals(key)) do
+      excs[#excs + 1] = { kind = a.kind, value = a.value, scope = "project", id = a.id }
+    end
   end
   for _, e in ipairs(opts.exceptions or {}) do
     excs[#excs + 1] = e
@@ -1207,7 +1214,12 @@ function M.wrap(cmd, project, tmp_dir, opts)
     plan = nil
   end
   plan = plan
-    or M.plan(cmd, project, tmp_dir, { exceptions = excs, env = opts.env, cwd = opts.cwd, bridge = opts.bridge })
+    or M.plan(
+      cmd,
+      project,
+      tmp_dir,
+      { exceptions = excs, env = opts.env, cwd = opts.cwd, bridge = opts.bridge, identity = opts.identity }
+    )
   if plan.blocked then
     return nil, plan.blocked
   end

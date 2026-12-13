@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### A session's worktree stands for its project
+
+- `opts.identity` of `plan()`, `wrap()` and `confirm()`: a launch in another directory of a project (a git worktree made for one agent) gets the project's remembered approvals, remembers the preview's approvals for the project, and with `preview = "once"` is shown once per project instead of once per worktree.
+
 ### A new `.git` (or `.envrc`, `.cargo`, ...) cannot be made during the run
 
 - `lua/xyno_sandbox/fsguard.lua`, `policy.guard_new` (default true): a seccomp filter hands every naming system call to a supervisor outside, which performs it itself, in the sandbox's mount namespace, from a private copy of the arguments, and refuses the protected names inside the project. Nothing is ever "continued", so rewriting the path mid-call changes nothing (specced with a second thread doing exactly that). The former expected failure ("a .git the agent creates itself in a NEW deep directory") is a passing spec.

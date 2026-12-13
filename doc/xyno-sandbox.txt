@@ -204,8 +204,12 @@ require("xyno_sandbox").wrap({cmd}, {project}, {tmp_dir})
     in Neovim's current directory when that is inside {project}, otherwise in
     {project}.
 
-    {opts} (also of confirm()): `env`, `cwd`, and `bridge = { port, lock }`,
-    which lets a sandbox with the filtered network reach exactly that port of
+    {opts} (also of confirm()): `env`, `cwd`, `identity` and
+    `bridge = { port, lock }`. `identity` is the project the directory stands
+    for (a session's git worktree of it): that project's remembered approvals
+    apply, approvals decided in the preview of this launch are remembered for
+    it, and preview = "once" counts once for all such directories of it.
+    `bridge` lets a sandbox with the filtered network reach exactly that port of
     your loopback (through a forwarder with a fixed destination) and read
     that lock file, <config>/ide/<port>.lock. A bridge is a way out of the
     sandbox: the server behind it must hold the client to |sees()|.

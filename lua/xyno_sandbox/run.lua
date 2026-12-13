@@ -34,7 +34,11 @@ end
 --- What "shown once" is remembered by: a launch with an IDE bridge allows more than one without,
 --- so it is shown once of its own.
 local function seen_key(project, opts)
-  return opts and opts.bridge and (project .. "\nide") or project
+  local key = project
+  if opts and opts.identity and opts.identity ~= project then
+    key = opts.identity .. "\nworktree" -- a session worktree of a project: shown once for all of them
+  end
+  return opts and opts.bridge and (key .. "\nide") or key
 end
 
 --- Should the preview be shown before this launch?
@@ -60,8 +64,10 @@ end
 --- @param project string
 --- @param tmp_dir string
 --- @param cb fun(ok: boolean, plan: table|string|nil, once: table[]|nil)
---- @param opts? { env?: table<string,string>, cwd?: string, bridge?: table }  what the launch adds
----   (the same as wrap() takes), so that the plan shown is the plan that runs
+--- @param opts? { env?: table<string,string>, cwd?: string, bridge?: table, identity?: string }  what the
+---   launch adds (the same as wrap() takes), so that the plan shown is the plan that runs. identity: the
+---   project this directory stands for (a git worktree of it): its approvals apply, decisions made in the
+---   preview are remembered for it, and preview = "once" counts for all such directories of it.
 function M.confirm(cmd, project, tmp_dir, cb, opts)
   opts = opts or {}
   local env = vim.tbl_extend("force", opts.env or {}, terminal_env())
@@ -77,13 +83,19 @@ function M.confirm(cmd, project, tmp_dir, cb, opts)
     return cb(false, st.reason .. (st.hint and (" (" .. st.hint .. ")") or ""))
   end
   local function build(once)
-    return sandbox.plan(cmd, project, tmp_dir, { exceptions = once, env = env, cwd = opts.cwd, bridge = opts.bridge })
+    return sandbox.plan(
+      cmd,
+      project,
+      tmp_dir,
+      { exceptions = once, env = env, cwd = opts.cwd, bridge = opts.bridge, identity = opts.identity }
+    )
   end
   if not M.should_confirm(project, opts) then
     return cb(true, build(nil), {})
   end
   require("xyno_sandbox.ui").show({
     project = project,
+    identity = opts.identity,
     confirm = true,
     status = sandbox.status,
     build = build,
