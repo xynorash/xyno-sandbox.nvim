@@ -3493,7 +3493,10 @@ function M.argv(plan, gated)
   end
   vim.list_extend(a, { "--chdir", plan.chdir, "--" })
   if gated then
-    vim.list_extend(a, { "/bin/sh", "-c", M.GATE_SCRIPT, "xyno-gate", "@xyno-gate-fd@", "/proc/1/status", "/proc/self/status" })
+    vim.list_extend(
+      a,
+      { "/bin/sh", "-c", M.GATE_SCRIPT, "xyno-gate", "@xyno-gate-fd@", "/proc/1/status", "/proc/self/status" }
+    )
   end
   if plan.net then
     local n = plan.net

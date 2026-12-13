@@ -243,7 +243,8 @@ describe("IDE bridge", function()
     write(mine, "x")
     with_home(home, function()
       local plan = sb.plan({ "claude" }, project, tmp, { bridge = { port = 5555, lock = mine } })
-      local text = table.concat(require("xyno_sandbox.ui").lines(plan, { project = project, status = sb.status() }), "\n")
+      local text =
+        table.concat(require("xyno_sandbox.ui").lines(plan, { project = project, status = sb.status() }), "\n")
       H.match(text, "IDE bridge", true)
       H.match(text, "127.0.0.1:5555", true)
       H.match(text, "5555.lock", true)
@@ -294,29 +295,32 @@ describe("the sandbox's read view", function()
     vim.uv.fs_unlink(outside_tmp)
   end)
 
-  it("sees() refuses /proc, /dev, /sys, relative paths and dangling links, and says which paths are writable", function()
-    local home, project, tmp, sb = world()
-    assert(uv.fs_symlink(home .. "/.ssh/nothing", project .. "/dangling"))
-    with_home(home, function()
-      local plan = sb.plan({ "bash" }, project, tmp)
-      for _, p in ipairs({
-        "/proc/self/environ",
-        "/proc/" .. uv.os_getpid() .. "/environ",
-        "/dev/null",
-        "/sys/kernel/hostname",
-        "src/main.rs",
-        project .. "/dangling",
-        project .. "/dangling/x",
-        project .. "/../.ssh/id_rsa",
-      }) do
-        H.eq(nil, (sb.sees(plan, p)), p)
-      end
-      local real, mode = sb.sees(plan, project .. "/src/main.rs")
-      H.eq({ project .. "/src/main.rs", "rw" }, { real, mode })
-      H.eq({ project .. "/new/file.rs", "rw" }, { sb.sees(plan, project .. "/new/file.rs") })
-      H.eq("ro", select(2, sb.sees(plan, "/etc/passwd")))
-    end)
-  end)
+  it(
+    "sees() refuses /proc, /dev, /sys, relative paths and dangling links, and says which paths are writable",
+    function()
+      local home, project, tmp, sb = world()
+      assert(uv.fs_symlink(home .. "/.ssh/nothing", project .. "/dangling"))
+      with_home(home, function()
+        local plan = sb.plan({ "bash" }, project, tmp)
+        for _, p in ipairs({
+          "/proc/self/environ",
+          "/proc/" .. uv.os_getpid() .. "/environ",
+          "/dev/null",
+          "/sys/kernel/hostname",
+          "src/main.rs",
+          project .. "/dangling",
+          project .. "/dangling/x",
+          project .. "/../.ssh/id_rsa",
+        }) do
+          H.eq(nil, (sb.sees(plan, p)), p)
+        end
+        local real, mode = sb.sees(plan, project .. "/src/main.rs")
+        H.eq({ project .. "/src/main.rs", "rw" }, { real, mode })
+        H.eq({ project .. "/new/file.rs", "rw" }, { sb.sees(plan, project .. "/new/file.rs") })
+        H.eq("ro", select(2, sb.sees(plan, "/etc/passwd")))
+      end)
+    end
+  )
 
   it("read_visible and write_visible never follow a link that appears after the check", function()
     local home, project, tmp, sb = world()
@@ -371,7 +375,13 @@ describe("the sandbox's read view", function()
       H.eq("fn main() { 1; }\n", read(project .. "/src/main.rs"))
       H.ok((sb.write_visible(plan, project .. "/src/new.rs", "new\n")))
       H.eq("new\n", read(project .. "/src/new.rs"))
-      for _, p in ipairs({ project .. "/.envrc", project .. "/.env", home .. "/.bashrc", "/etc/passwd", project .. "/link-out" }) do
+      for _, p in ipairs({
+        project .. "/.envrc",
+        project .. "/.env",
+        home .. "/.bashrc",
+        "/etc/passwd",
+        project .. "/link-out",
+      }) do
         local before = read(p)
         H.not_ok((sb.write_visible(plan, p, "PWNED")), p)
         H.eq(before, read(p), p)

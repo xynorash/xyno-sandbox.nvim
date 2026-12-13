@@ -200,6 +200,19 @@ require("xyno_sandbox").wrap({cmd}, {project}, {tmp_dir})
     in Neovim's current directory when that is inside {project}, otherwise in
     {project}.
 
+    {opts} (also of confirm()): `env`, `cwd`, and `bridge = { port, lock }`,
+    which lets a sandbox with the filtered network reach exactly that port of
+    your loopback (through a forwarder with a fixed destination) and read
+    that lock file, <config>/ide/<port>.lock. A bridge is a way out of the
+    sandbox: the server behind it must hold the client to |sees()|.
+
+                                                                      *sees()*
+require("xyno_sandbox").sees({plan}, {path})
+    The real path and "rw" or "ro" when the sandbox of {plan} can read {path}
+    itself, else nil. read_visible({plan}, {path}) returns its bytes without
+    following any link; write_visible({plan}, {path}, {data}) writes only
+    where the sandbox could.
+
                                                                       *plan()*
 require("xyno_sandbox").plan({cmd}, {project}, {tmp_dir}, {opts})
     The structured plan the preview shows and |wrap()| runs. Pure builder:

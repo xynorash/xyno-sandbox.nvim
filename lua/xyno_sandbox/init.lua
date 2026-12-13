@@ -601,7 +601,10 @@ function M.argv(plan)
   local at = 3 + #plan.env_pass -- env, -i, the variables; here bwrap starts
   local pid, start = owner()
   local keep = { vim.v.progpath, "-u", "NONE", "-i", "NONE", "--headless" }
-  vim.list_extend(keep, { "--cmd", "lua " .. LOADER:format(assert(lifeline_path())), "-l", "/dev/null", pid, start, "--" })
+  vim.list_extend(
+    keep,
+    { "--cmd", "lua " .. LOADER:format(assert(lifeline_path())), "-l", "/dev/null", pid, start, "--" }
+  )
   for i, v in ipairs(keep) do
     table.insert(a, at + i - 1, v)
   end
@@ -1127,7 +1130,8 @@ function M.wrap(cmd, project, tmp_dir, opts)
     )
     plan = nil
   end
-  plan = plan or M.plan(cmd, project, tmp_dir, { exceptions = excs, env = opts.env, cwd = opts.cwd, bridge = opts.bridge })
+  plan = plan
+    or M.plan(cmd, project, tmp_dir, { exceptions = excs, env = opts.env, cwd = opts.cwd, bridge = opts.bridge })
   if plan.blocked then
     return nil, plan.blocked
   end

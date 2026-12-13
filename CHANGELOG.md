@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Editor integrations: a bridge of one port, and the sandbox's read view
+
+- `opts.bridge = { port, lock }` of `plan()`, `wrap()` and `confirm()`: a sandbox with the filtered network reaches that one port of the host's loopback (a forwarder with a fixed destination, next to the proxy's socket) and reads that one lock file; other editors' lock files are masked. The preview names both. Anything that is not `<config>/ide/<port>.lock` or a port from 1024 to 65535 (not the relay's) is refused.
+- `sees()`, `read_visible()`, `write_visible()`: what an IDE server may show or save for a sandboxed client, computed from the mounts of the command line. Reads and writes use `openat2` with `RESOLVE_NO_SYMLINKS`, so a link put there after the check is not followed. `/proc`, `/sys` and `/dev` are always refused.
+- `confirm()` takes `env`, `cwd` and `bridge`, so the plan shown is the plan that runs; a launch with a bridge is shown once of its own (`preview = "once"`).
+
 ### The sandbox that outlived its launcher: root cause and lifeline
 
 - **Root cause** (bubblewrap 0.11.1 source, then reproduced): `--die-with-parent` is armed late and never checked. The outer bwrap calls `prctl(PR_SET_PDEATHSIG)` only after it has cloned the sandbox; the sandbox's pid 1 calls it in `do_init()`, after every mount; neither looks whether its parent is still there. A parent that dies before that is never noticed. Three shapes: both bwraps and the agent stay (the launcher died first); pid 1 and the agent stay (the outer bwrap died first); the clone stays blocked before its setup (the outer bwrap died before it released it). It is not the runner: in a local loop (bwrap alone under `sh`, parent killed 1 to 12 ms after launch) 233 of 600 launches left processes behind. The spec that failed on the hosted runner killed its `sh` parent the moment it existed, because its readiness wait matched the shell's own command line; the plugin-free probe slept 1.5 s before the kill, which is why it always passed. The relay heartbeat stays as a second line.

@@ -248,6 +248,26 @@ end
 vim.system(wrapped, { cwd = project_root }, function() vim.schedule(handle.release) end)
 ```
 
+### Editor integrations (an IDE server in your Neovim)
+
+An agent CLI that talks to the editor (claude's IDE integration, for example) needs one port of your loopback and the lock file that holds the port's token. A sandbox with the filtered network has neither: its loopback is its own. `bridge` gives it exactly those two:
+
+```lua
+local opts = { bridge = { port = port, lock = home .. "/.claude/ide/" .. port .. ".lock" } }
+sandbox.confirm(cmd, project, tmp_dir, function(ok, plan) ... end, opts) -- the preview names the bridge
+local wrapped, err, handle = sandbox.wrap(cmd, project, tmp_dir, opts)
+```
+
+The sandbox's `127.0.0.1:port` is piped to yours and to nothing else (the destination is fixed outside; nothing the agent sends chooses it), the lock file is bound read-only and no other editor's lock file is visible. `handle.bridge.owns(peer_port)` tells whether a connection your server accepted came from that sandbox.
+
+**The bridge is a channel out of the sandbox**: whatever your server does for a client, it does with your privileges. A server that opens, reads or saves files must hold a sandboxed client to the sandbox's own view, and these answer from the very mounts of the command that runs:
+
+```lua
+sandbox.sees(handle.plan, path)               -- real path, "rw" | "ro"; nil: the agent cannot read it
+sandbox.read_visible(handle.plan, path)       -- its bytes, opened without following any link
+sandbox.write_visible(handle.plan, path, data) -- only where the agent could write itself
+```
+
 ### Mapping from xynovim's option variables
 
 | xynovim | xyno-sandbox |

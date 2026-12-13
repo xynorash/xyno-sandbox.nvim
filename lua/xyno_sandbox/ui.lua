@@ -228,7 +228,11 @@ function M.lines(plan, ctx)
   op_section("Agent transcripts", "projects")
   if plan.bridge then
     add("")
-    add("IDE bridge: the agent talks to this editor. Forwarded: 127.0.0.1:" .. plan.bridge.port .. " of this machine, no other port.")
+    add(
+      "IDE bridge: the agent talks to this editor. Forwarded: 127.0.0.1:"
+        .. plan.bridge.port
+        .. " of this machine, no other port."
+    )
     if not plan.net then
       add("  (the network is open: every local port is reachable anyway)")
     end
