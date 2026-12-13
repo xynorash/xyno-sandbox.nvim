@@ -249,7 +249,10 @@ bwrap, the agent and the network relay end with Neovim and with the process
 that runs the command, also when either dies while the sandbox is starting:
 --die-with-parent alone misses that, so a lifeline process outside the sandbox
 kills everything below it (lifeline.lua; a command whose starter has already
-exited starts nothing). The relay also exits on SIGTERM, on parent loss and
+exited starts nothing). Nothing of the agent starts before the kernel can end
+the sandbox even with both lifeline processes killed, and the code run outside
+the sandbox is the code loaded with the plugin, never a later version from
+disk. The relay also exits on SIGTERM, on parent loss and
 when the proxy socket is gone.
 Environment variables that look like secrets are removed: bwrap itself starts
 with `env -i` and only the allowed variables (the bwrap found by the readiness
