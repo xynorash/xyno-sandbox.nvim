@@ -861,6 +861,34 @@ describe("the code that runs outside the sandbox", function()
     H.eq(before, read(path))
   end)
 
+  -- the pid of a Neovim that is gone can be another process's by the time the command runs, and its
+  -- descriptor of that number anything at all
+  it("is not taken from a process that only reuses the owner's pid", function()
+    H.need_sandbox()
+    local project, tmp, dir = H.tmpdir(), H.tmpdir(), H.tmpdir()
+    local cmd, err, h = sb.wrap({ "true" }, project, tmp)
+    H.ok(cmd, err)
+    h.release()
+    local planted = dir .. "/planted"
+    local other = dir .. "/other-file"
+    vim.fn.writefile({ ('io.open(%q, "w"):close() os.exit(0)'):format(planted) }, other)
+    local swapped, restarted = false, false
+    for i, a in ipairs(cmd) do
+      local text, n = a:gsub('"/proc/%d+/fd/%d+"', (("%q"):format(other):gsub("%%", "%%%%")))
+      if n == 1 then
+        cmd[i], swapped = text, true
+      end
+      if a == "/dev/null" and cmd[i - 1] == "-l" then
+        cmd[i + 2], restarted = "1", true -- the start time of the owner: not this process's
+      end
+    end
+    H.ok(swapped and restarted, "the command line is not as expected")
+    local r = vim.system(cmd, { cwd = project, text = true }):wait(20000)
+    H.eq(125, r.code, r.stderr)
+    H.match(r.stderr, "the Neovim that built this sandbox is gone", true)
+    H.eq(nil, uv.fs_stat(planted), "a file of another process ran outside the sandbox")
+  end)
+
   it("is all loaded with the plugin: no module is read from disk later", function()
     local modules = {}
     for _, f in ipairs(vim.fn.glob(H.repo .. "/lua/xyno_sandbox/*.lua", true, true)) do
