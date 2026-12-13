@@ -4,7 +4,7 @@
 
 ### A session's worktree stands for its project
 
-- `opts.identity` of `plan()`, `wrap()` and `confirm()`: a launch in another directory of a project (a git worktree made for one agent) gets the project's remembered approvals, remembers the preview's approvals for the project, and with `preview = "once"` is shown once per project instead of once per worktree. The private copy of `~/.claude.json` keeps the project's record too (without it claude asked its folder-trust question in every new worktree), and the project's agent memory is shown read-only (not its transcripts).
+- `opts.identity` of `plan()`, `wrap()` and `confirm()`: a launch in another directory of a project (a git worktree made for one agent) gets the project's remembered approvals, remembers the preview's approvals for the project, and with `preview = "once"` is shown once per project instead of once per worktree. The private copy of `~/.claude.json` keeps the project's record too (without it claude asked its folder-trust question in every new worktree), and the project's agent memory is shown read-only (not its transcripts). With `claude_config` the worktree also gets the project's per-project MCP servers (approved for the project), and a folder-trust answer given there is kept for the project, not for the worktree that is deleted later.
 
 ### Your Claude configuration in the sandbox (`claude_config`, off by default)
 
