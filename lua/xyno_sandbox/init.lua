@@ -505,8 +505,63 @@ function M.plan(cmd, project, tmp_dir, opts)
   })
 end
 
--- The process that keeps a sandbox from outliving its launcher and this Neovim (see its head).
-local LIFELINE = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h") .. "/lifeline.lua"
+-- The process that keeps a sandbox from outliving its launcher and this Neovim (see its head). It runs
+-- OUTSIDE the sandbox, and the file it comes from may be in a project an agent can write (the plugin's
+-- own checkout): it is read once, when the plugin is loaded, and what runs is that text, from a memory
+-- file of this Neovim that nothing can change.
+local LIFELINE_SOURCE = (function()
+  local dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h")
+  local f = io.open(dir .. "/lifeline.lua", "rb")
+  local text = f and f:read("*a")
+  if f then
+    f:close()
+  end
+  return text
+end)()
+
+local lifeline_file -- /proc/<this Neovim>/fd/<n>
+--- The path of the sealed memory file that holds the lifeline (made at the first use). nil, why.
+local function lifeline_path()
+  if lifeline_file then
+    return lifeline_file
+  end
+  if not LIFELINE_SOURCE then
+    return nil, "lifeline.lua could not be read when the plugin was loaded"
+  end
+  local ffi = require("ffi")
+  -- (under names of our own: another plugin may have declared these already)
+  pcall(
+    ffi.cdef,
+    [[
+    int xyno_memfd_create(const char *name, unsigned int flags) __asm__("memfd_create");
+    int xyno_fcntl(int fd, int cmd, ...) __asm__("fcntl");
+    long xyno_write(int fd, const char *buf, size_t n) __asm__("write");
+    int xyno_close(int fd) __asm__("close");
+  ]]
+  )
+  local C = ffi.C
+  local fd = C.xyno_memfd_create("xyno-lifeline", 3) -- MFD_CLOEXEC | MFD_ALLOW_SEALING
+  if fd < 0 then
+    return nil, "memfd_create failed (errno " .. ffi.errno() .. ")"
+  end
+  local at = 0
+  while at < #LIFELINE_SOURCE do
+    local rest = LIFELINE_SOURCE:sub(at + 1)
+    local n = tonumber(C.xyno_write(fd, rest, #rest))
+    if n <= 0 then
+      C.xyno_close(fd)
+      return nil, "the memory file of the lifeline could not be written"
+    end
+    at = at + n
+  end
+  -- F_ADD_SEALS: no more seals, no shrinking, growing or writing
+  if C.xyno_fcntl(fd, 1033, ffi.new("int", 15)) ~= 0 then
+    C.xyno_close(fd)
+    return nil, "the memory file of the lifeline could not be sealed"
+  end
+  lifeline_file = ("/proc/%d/fd/%d"):format(vim.uv.os_getpid(), fd)
+  return lifeline_file
+end
 
 local owner_start -- this Neovim's start time: with the pid, it names this process and no later one
 local function owner()
@@ -521,14 +576,31 @@ local function owner()
   return tostring(vim.uv.os_getpid()), owner_start or "0"
 end
 
+-- What the lifeline's Neovim runs with --cmd, before the rest of its start-up (`-l /dev/null` after it
+-- makes the following words the script's arguments). The text is taken from the owning Neovim's memory
+-- file, and used only if that Neovim is still there once it was read: a reused pid cannot then have
+-- answered for it.
+local LOADER = table.concat({
+  -- (what is opened here is closed here: a descriptor left open would reach the agent)
+  'local function read(p) local f = io.open(p, "rb"); if not f then return nil end',
+  'local t = f:read("*a"); f:close(); return t end',
+  'local text = read("%s"); local now = (read("/proc/" .. arg[1] .. "/stat") or ""):match("^.*%%) (.*)$")',
+  "if not (text and now and vim.split(now, ' ')[20] == arg[2]) then",
+  'io.stderr:write("xyno-sandbox: the Neovim that built this sandbox is gone, nothing was started\\n")',
+  "os.exit(125) end",
+  'local _, why = pcall(function() return assert(load(text, "@lifeline.lua"))() end)',
+  'io.stderr:write("xyno-sandbox: lifeline.lua: " .. tostring(why) .. "\\n"); os.exit(125)',
+}, " ")
+
 --- The command line of a plan: `env -i` with the passed variables, then the lifeline, then bwrap. The
 --- lifeline ties the sandbox to whoever runs the command AND to this Neovim; the same plan gives the
 --- same list within one Neovim.
 function M.argv(plan)
-  local a = plan_mod.argv(plan)
+  local a = plan_mod.argv(plan, true)
   local at = 3 + #plan.env_pass -- env, -i, the variables; here bwrap starts
   local pid, start = owner()
-  local keep = { vim.v.progpath, "-u", "NONE", "-i", "NONE", "--headless", "-l", LIFELINE, pid, start, "--" }
+  local keep = { vim.v.progpath, "-u", "NONE", "-i", "NONE", "--headless" }
+  vim.list_extend(keep, { "--cmd", "lua " .. LOADER:format(assert(lifeline_path())), "-l", "/dev/null", pid, start, "--" })
   for i, v in ipairs(keep) do
     table.insert(a, at + i - 1, v)
   end
@@ -1040,8 +1112,9 @@ function M.wrap(cmd, project, tmp_dir, opts)
     return nil, plan.blocked
   end
   -- without its lifeline a sandbox could outlive its launcher: refuse rather than start one
-  if vim.fn.executable(vim.v.progpath) ~= 1 or not vim.uv.fs_stat(LIFELINE) then
-    return nil, "the sandbox cannot be tied to this Neovim (" .. vim.v.progpath .. " -l " .. LIFELINE .. ")"
+  local lifeline, broken = lifeline_path()
+  if vim.fn.executable(vim.v.progpath) ~= 1 or not lifeline then
+    return nil, "the sandbox cannot be tied to this Neovim (" .. (broken or vim.v.progpath) .. ")"
   end
   local netf
   if plan.net then
@@ -1169,6 +1242,12 @@ end
 --- Run `cmd` wrapped in a terminal split (see xyno_sandbox.run).
 function M.run(cmd, opts)
   return require("xyno_sandbox.run").run(cmd, opts)
+end
+
+-- Everything that runs in this Neovim is loaded now: a module read later, after an agent has run,
+-- could come from a checkout that agent rewrote.
+for _, name in ipairs({ "exceptions", "net", "run", "sanitize", "scan", "ui" }) do
+  require("xyno_sandbox." .. name)
 end
 
 return M
