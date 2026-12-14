@@ -161,17 +161,14 @@ describe("temp files", function()
   end)
 end)
 
-describe("known limits, kept visible", function()
-  xfail(
-    "a .git the agent creates itself in a NEW deep directory is read-only",
-    "inside the run a fresh nested repository (git init in a new directory beyond the masked shallow directories) can still be planted; the end-of-run sweep quarantines it (round6_spec)",
-    function()
-      local project = H.tmpdir()
-      local out = inside(
-        project,
-        "mkdir -p fresh/sub && cd fresh/sub && git init -q . 2>/dev/null && echo 'x' >> .git/config && echo PLANTED"
-      )
-      H.no_match(out, "PLANTED", true, out)
-    end
-  )
+describe("names in directories that did not exist at launch", function()
+  it("a .git the agent creates itself in a NEW deep directory is refused during the run", function()
+    local project = H.tmpdir()
+    local out = inside(
+      project,
+      "mkdir -p fresh/sub && cd fresh/sub && git init -q . 2>/dev/null && echo 'x' >> .git/config && echo PLANTED"
+    )
+    H.no_match(out, "PLANTED", true, out)
+    H.eq(nil, vim.uv.fs_stat(project .. "/fresh/sub/.git"))
+  end)
 end)

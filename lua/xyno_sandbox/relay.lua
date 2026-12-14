@@ -9,6 +9,16 @@
 -- sandbox died: the parent changes), and when the proxy's socket no longer exists (the launcher
 -- removes the socket directory on release).
 local uv = vim.uv
+-- The relay is not under the supervisor's filter, and the agent is its parent: it must not be traced or
+-- its memory opened, or it would be a way out of that filter. Not dumpable: the agent has no capability
+-- in this user namespace, so the kernel refuses (PR_SET_DUMPABLE = 4). Said before READY, which is
+-- before anything of the agent runs.
+pcall(function()
+  local ffi = require("ffi")
+  ffi.cdef("int prctl(int option, ...);")
+  local zero = ffi.new("unsigned long", 0)
+  ffi.C.prctl(4, zero, zero, zero, zero)
+end)
 -- nvim starts an RPC server of its own (a unix socket $XDG_RUNTIME_DIR/nvim.<pid>.0): the relay needs
 -- none, and nothing inside the sandbox should be able to connect to it
 pcall(function()
@@ -56,42 +66,57 @@ local function pump(a, b, done, abort)
   a:read_start(on_read)
 end
 
-local server = uv.new_tcp()
-local ok, err = server:bind("127.0.0.1", port)
-if not ok then
-  io.stderr:write("relay: cannot bind 127.0.0.1:" .. port .. ": " .. tostring(err) .. "\n")
-  os.exit(1)
-end
-local lok, lerr = server:listen(128, function(e)
-  if e then
-    return
+-- 127.0.0.1:`at` of the sandbox's loopback, piped into the unix socket `to` outside
+local function serve(at, to)
+  local server = uv.new_tcp()
+  local ok, err = server:bind("127.0.0.1", at)
+  if not ok then
+    io.stderr:write("relay: cannot bind 127.0.0.1:" .. at .. ": " .. tostring(err) .. "\n")
+    os.exit(1)
   end
-  local client = uv.new_tcp()
-  server:accept(client)
-  local up = uv.new_pipe(false)
-  up:connect(sock, function(cerr)
-    if cerr then
-      safe_close(up)
-      return safe_close(client)
+  local lok, lerr = server:listen(128, function(e)
+    if e then
+      return
     end
-    local n = 0
-    local function close_all()
-      safe_close(up)
-      safe_close(client)
-    end
-    local function done()
-      n = n + 1
-      if n == 2 then
-        close_all()
+    local client = uv.new_tcp()
+    server:accept(client)
+    local up = uv.new_pipe(false)
+    up:connect(to, function(cerr)
+      if cerr then
+        safe_close(up)
+        return safe_close(client)
       end
-    end
-    pump(client, up, done, close_all)
-    pump(up, client, done, close_all)
+      local n = 0
+      local function close_all()
+        safe_close(up)
+        safe_close(client)
+      end
+      local function done()
+        n = n + 1
+        if n == 2 then
+          close_all()
+        end
+      end
+      pump(client, up, done, close_all)
+      pump(up, client, done, close_all)
+    end)
   end)
-end)
-if not lok then
-  io.stderr:write("relay: cannot listen: " .. tostring(lerr) .. "\n")
-  os.exit(1)
+  if not lok then
+    io.stderr:write("relay: cannot listen: " .. tostring(lerr) .. "\n")
+    os.exit(1)
+  end
+end
+serve(port, sock)
+-- the IDE bridge of the launcher, when it asked for one: "PORT\tSOCKET" lines next to the proxy's socket
+local bridges = io.open((sock:match("^(.*/)") or "./") .. "bridges", "r")
+if bridges then
+  for line in bridges:lines() do
+    local at, to = line:match("^(%d+)\t(/.+)$")
+    if at then
+      serve(tonumber(at), to)
+    end
+  end
+  bridges:close()
 end
 -- lifetime
 local signals = {}

@@ -817,3 +817,33 @@ describe("docs", function()
     H.no_match(text, "the network is open: the preview shows it", true)
   end)
 end)
+
+describe("a deep $TMPDIR", function()
+  it("does not stop the agent: the proxy's socket goes to a short directory of its own", function()
+    H.need_sandbox()
+    local deep = H.tmpdir() .. "/" .. string.rep("very-deep-directory-name/", 4)
+    vim.fn.mkdir(deep, "p")
+    local project, tmp, dir = H.tmpdir(), H.tmpdir(), H.tmpdir()
+    local script = dir .. "/launch.lua"
+    vim.fn.writefile({
+      ("vim.opt.runtimepath:prepend(%q)"):format(H.repo),
+      'local sb = require("xyno_sandbox")',
+      ('require("xyno_sandbox.store").dir_override = %q'):format(dir .. "/state"),
+      ("local argv, err, h = sb.wrap({ 'sh', '-c', 'echo proxy=$HTTPS_PROXY' }, %q, %q)"):format(project, tmp),
+      "if not argv then io.stderr:write(tostring(err)) os.exit(3) end",
+      ("local r = vim.system(argv, { cwd = %q, text = true }):wait(60000)"):format(project),
+      "h.release()",
+      "io.write(vim.fn.tempname(), '\\n', h.net_dir, '\\n', r.stdout, r.stderr)",
+      "os.exit(r.code)",
+    }, script)
+    local r = vim
+      .system({ vim.v.progpath, "--headless", "-l", script }, { text = true, env = { TMPDIR = deep } })
+      :wait(120000)
+    H.eq(0, r.code, r.stderr)
+    local lines = vim.split(r.stdout, "\n", { trimempty = true })
+    H.ok(#(lines[1] .. ".net/proxy.sock") > 100, "the editor's temporary directory is not deep: " .. lines[1])
+    H.match(lines[2], "^/tmp/xyno%-%x+%.net$")
+    H.eq(nil, uv.fs_stat(lines[2]), "the directory is removed with the launch")
+    H.match(lines[3], "proxy=http://127.0.0.1:", true)
+  end)
+end)

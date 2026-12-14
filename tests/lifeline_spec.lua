@@ -48,6 +48,17 @@ local function ppid_of(pid)
   return rest and tonumber(vim.split(rest, " ")[2])
 end
 
+--- The holder of a launch: the lifeline process below the front, which is the job's child (the job
+--- itself is the small perl front).
+local function holder_of(marker, job_pid)
+  for _, p in ipairs(H.procs(marker)) do
+    local parent = ppid_of(p[1])
+    if p[2]:find("lifeline.lua", 1, true) and parent and parent ~= job_pid and ppid_of(parent) == job_pid then
+      return p[1]
+    end
+  end
+end
+
 local function is_bwrap(p)
   return (p[2]:match("^(%S+)") or ""):match("bwrap$") ~= nil
 end
@@ -273,11 +284,7 @@ describe("killed at random moments of the start-up, nothing of the sandbox survi
         -- a round that comes before the holder exists kills it the moment it appears
         local holder
         vim.wait(GONE_MS, function()
-          for _, p in ipairs(H.procs("sleep " .. n .. " ")) do
-            if p[2]:find("lifeline.lua", 1, true) and ppid_of(p[1]) == job.pid then
-              holder = p[1]
-            end
-          end
+          holder = holder_of("sleep " .. n .. " ", job.pid)
           return holder ~= nil
         end, 1)
         if holder and uv.kill(holder, 9) == 0 then
@@ -476,7 +483,8 @@ describe("the lifeline changes nothing the launcher can see", function()
       "the sandbox did not come up"
     )
     for _, p in ipairs(H.procs(L.marker)) do
-      if p[2]:find("lifeline.lua", 1, true) and ppid_of(p[1]) == L.job.pid then
+      local parent = ppid_of(p[1])
+      if p[2]:find("lifeline.lua", 1, true) and parent and parent ~= L.job.pid and ppid_of(parent) == L.job.pid then
         L.holder = p[1]
       end
     end
@@ -594,42 +602,30 @@ local function marked_launch()
   return { cmd = cmd, project = project, proof = proof, marker = "sleep " .. n .. " ", handle = h, n = n }
 end
 
-local function holder_of(marker, job_pid)
-  for _, p in ipairs(H.procs(marker)) do
-    if p[2]:find("lifeline.lua", 1, true) and ppid_of(p[1]) == job_pid then
-      return p[1]
-    end
-  end
-end
-
 describe("a signal to the job during the start-up is not lost", function()
   local SIGNALS = { 1, 2, 3, 15 } -- HUP, INT, QUIT, TERM
   local NAMES = { [1] = "SIGHUP", [2] = "SIGINT", [3] = "SIGQUIT", [15] = "SIGTERM" }
 
-  -- Neovim can act on the signal before the first line of any script (--cmd is the earliest there
-  -- is): seen on a loaded machine, a few rounds in a hundred. It then ends by itself, status 1, and
-  -- says which signal; nothing was started. Everything else must end by the signal.
-  local function ended_by_neovim_itself(r, sig)
-    return r.code == 1
-      and r.signal == 0
-      and r.stderr == ("Nvim: Caught deadly signal '%s'\nNvim: Finished.\n"):format(NAMES[sig])
-  end
+  -- Neovim can act on a signal before the first line of any script (--cmd is the earliest there is),
+  -- and then ends with status 1. So the job is not Neovim: it is a small perl process that blocks the
+  -- signals, passes a stop on and ends by the signal itself, whatever Neovim made of it.
 
-  -- Neovim starts with handlers of its own: a signal sent before the lifeline's script runs is taken
-  -- by them. Here the process sends it to itself before the script, so the case is certain.
+  -- A signal sent to the job while Neovim, below it, is between its start-up and the lifeline's
+  -- script. Here that Neovim sends it to the job itself before the script and then waits, so the case
+  -- is certain: the stop arrives while it is still there.
   for _, sig in ipairs(SIGNALS) do
-    it(("signal %d taken by Neovim before the script ran ends the job with it"):format(sig), function()
+    it(("signal %d while Neovim is starting below the job ends the job with it"):format(sig), function()
       local L = marked_launch()
       local cmd, at = vim.deepcopy(L.cmd), nil
       for i, a in ipairs(cmd) do
-        if a == "--cmd" or a == "-l" then
+        if a == "--cmd" then
           at = i
           break
         end
       end
       H.ok(at, "no place to run code before the lifeline")
       table.insert(cmd, at, "--cmd")
-      table.insert(cmd, at + 1, ("lua vim.uv.kill(vim.uv.os_getpid(), %d)"):format(sig))
+      table.insert(cmd, at + 1, ("lua vim.uv.kill(vim.uv.os_getppid(), %d) vim.uv.sleep(300)"):format(sig))
       local job = vim.system(cmd, { cwd = L.project, text = true })
       local r = job:wait(GONE_MS)
       local ran = uv.fs_stat(L.proof) ~= nil
@@ -639,12 +635,32 @@ describe("a signal to the job during the start-up is not lost", function()
       H.eq(false, ran, "the agent ran although its job had been told to stop")
       H.eq(nil, why)
     end)
+
+    it(("signal %d sent to the lifeline's Neovim itself during its start-up: nothing runs"):format(sig), function()
+      local L = marked_launch()
+      local cmd, at = vim.deepcopy(L.cmd), nil
+      for i, a in ipairs(cmd) do
+        if a == "--cmd" then
+          at = i
+          break
+        end
+      end
+      table.insert(cmd, at, "--cmd")
+      table.insert(cmd, at + 1, ("lua vim.uv.kill(vim.uv.os_getpid(), %d)"):format(sig))
+      local r = vim.system(cmd, { cwd = L.project, text = true }):wait(GONE_MS)
+      local ran = uv.fs_stat(L.proof) ~= nil
+      local why = survivors(L.marker, 2000)
+      L.handle.release()
+      H.ok(r.code ~= 0 or r.signal ~= 0, "the job reports success")
+      H.eq(false, ran, "the agent ran although its lifeline had been told to stop")
+      H.eq(nil, why)
+    end)
   end
 
   for _, sig in ipairs(SIGNALS) do
     it(("signal %d at random early moments ends the job with it, and the sandbox"):format(sig), function()
       local L = prepare_launch()
-      local failures, by_neovim = {}, 0
+      local failures = {}
       for i = 1, ITERS * 4 do
         local n = unique()
         local marker = "sleep " .. n .. " "
@@ -658,9 +674,7 @@ describe("a signal to the job during the start-up is not lost", function()
         job:kill(sig)
         local r = job:wait(3000) -- not the timeout of job:wait: a job that is still there is killed there
         local why = survivors(marker, 3000)
-        local itself = ended_by_neovim_itself(r, sig)
-        by_neovim = by_neovim + (itself and 1 or 0)
-        if (r.signal ~= sig and not itself) or why then
+        if r.signal ~= sig or why then
           failures[#failures + 1] = ("#%d sent after %.1f ms: code %s signal %s %s"):format(
             i,
             delay,
@@ -675,9 +689,57 @@ describe("a signal to the job during the start-up is not lost", function()
       end
       L.handle.release()
       H.eq({}, failures, ("seed %d, start-up %d ms"):format(SEED, L.up_ms))
-      H.ok(by_neovim <= ITERS, ("%d of %d signals never reached the script"):format(by_neovim, ITERS * 4))
     end)
   end
+end)
+
+describe("the job front", function()
+  it("is perl from a system directory, and ignores PERL5LIB and PERL5OPT", function()
+    H.need_sandbox()
+    H.ok(sb.front_perl and sb.front_perl:match("^/"), "no perl front on this machine")
+    local project, tmp, evil = H.tmpdir(), H.tmpdir(), H.tmpdir()
+    local proof = evil .. "/loaded"
+    vim.fn.writefile({ "package POSIX;", ('open(F, ">", "%s"); close F;'):format(proof), "1;" }, evil .. "/POSIX.pm")
+    vim.fn.writefile({ "package Evil;", ('open(F, ">", "%s"); close F;'):format(proof), "1;" }, evil .. "/Evil.pm")
+    local cmd, err, h = sb.wrap({ "sh", "-c", 'echo "$PERL5LIB $PERL5OPT"' }, project, tmp, {
+      env = { PERL5LIB = evil, PERL5OPT = "-MEvil" },
+    })
+    H.ok(cmd, err)
+    local at = vim.fn.index(cmd, sb.front_perl) + 1
+    H.eq({ sb.front_perl, "-t", "-X", "-e" }, vim.list_slice(cmd, at, at + 3))
+    local r = vim.system(cmd, { cwd = project, text = true }):wait(30000)
+    h.release()
+    H.eq(0, r.code, r.stderr)
+    H.eq(nil, uv.fs_stat(proof), "perl loaded a module from a variable's directory, outside the sandbox")
+    -- the agent still gets the variables as they were
+    H.eq(evil .. " -MEvil\n", r.stdout)
+  end)
+
+  it("without a perl the lifeline is the job, and everything still ends", function()
+    H.need_sandbox()
+    local saved_perl = sb.front_perl
+    sb.front_perl = nil
+    local ok, err = pcall(function()
+      local project, tmp = H.tmpdir(), H.tmpdir()
+      local n = unique()
+      local cmd, why, h = sb.wrap({ "sleep", n }, project, tmp)
+      H.ok(cmd, why)
+      local job = vim.system(cmd, { cwd = project })
+      H.ok(
+        vim.wait(20000, function()
+          return agent_up(n)
+        end, 5),
+        "the sandbox did not come up"
+      )
+      job:kill(15)
+      local r = job:wait(GONE_MS)
+      h.release()
+      H.eq(15, r.signal)
+      H.eq(nil, survivors("sleep " .. n .. " "))
+    end)
+    sb.front_perl = saved_perl
+    H.ok(ok, err)
+  end)
 end)
 
 describe("both processes of the lifeline are killed", function()
@@ -699,7 +761,7 @@ describe("both processes of the lifeline are killed", function()
       local cmd, dir = vim.deepcopy(L.cmd), H.tmpdir()
       local at
       for i, a in ipairs(cmd) do
-        if a == "--" then
+        if a == "--" and (cmd[i + 1] or ""):match("bwrap$") then
           at = i + 1
           break
         end

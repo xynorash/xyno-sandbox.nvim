@@ -11,6 +11,8 @@
 -- launcher (xyno_sandbox.wrap) and the preview (:XynoSandboxPolicy) both
 -- consume the same plan, so what is shown is what runs.
 local M = {}
+local rules = require("xyno_sandbox.rules")
+local agent_config = require("xyno_sandbox.agent_config")
 
 -- ----------------------------------------------------------------- policy
 
@@ -173,6 +175,9 @@ M.WATCH_EXTRA = { ".npmrc", ".yarnrc", ".yarnrc.yml" }
 -- and again when the run ends; a new one is moved into a quarantine and the project is marked (xyno_sandbox.guard).
 M.WATCH_NAMES = vim.list_extend(vim.list_extend({ ".git" }, M.MEMBER_READONLY), M.WATCH_EXTRA)
 M.WATCH_DIRS_MAX = 400
+-- The names the supervisor refuses to create in the project during a run (fsguard.lua): what the
+-- end-of-run check would move away.
+M.GUARDED_NAMES = M.WATCH_NAMES
 -- Files the agent edits for a reason and that run on your machine later (a build, a test run, CI). Never
 -- locked; the preview lists the ones that exist and the end-of-run report summarises what changed in them
 -- (xyno_sandbox.guard). Every file directly in a .github/workflows directory counts too.
@@ -1152,6 +1157,19 @@ function M.real_probes()
     realpath = function(p)
       return uv.fs_realpath(p)
     end,
+    --- the text of a small file, or nil
+    read = function(p)
+      local st = uv.fs_stat(p)
+      if not st or st.type ~= "file" or st.size > 16 * 1024 * 1024 then
+        return nil
+      end
+      local f = io.open(p, "rb")
+      local text = f and f:read("*a")
+      if f then
+        f:close()
+      end
+      return text
+    end,
     --- { nlink, dev, ino } of a path (symlinks followed), or nil
     tree_cache = true,
     stat_info = function(p)
@@ -1281,72 +1299,8 @@ local function resolve_gitfile(probes, dotgit, dir)
   return out
 end
 
---- Lua pattern of a glob (`*` = any characters), anchored.
-local function glob_pattern(g)
-  return "^" .. g:gsub("[%^%$%(%)%%%.%[%]%+%-%?]", "%%%0"):gsub("%*", ".*") .. "$"
-end
-
---- A matcher for base names: `globs` (`*` = any characters) minus `except`, case-insensitive, public keys
---- (`*.pub`) never. Built once per list: exact names are a set lookup, `prefix*` and `*suffix` are bucketed by
---- their first / last character, only the rest runs a Lua pattern. A walk over a directory of 100000 files
---- compiled every glob again for every file (18 s); this is a few hundred milliseconds.
---- @return fun(name: string): boolean
-function M.secret_matcher(globs, except)
-  local exact, ex_set, prefix, suffix, mixed = {}, {}, {}, {}, {}
-  for _, e in ipairs(except or {}) do
-    ex_set[e:lower()] = true
-  end
-  for _, g in ipairs(globs) do
-    local l = g:lower()
-    local stars = select(2, l:gsub("%*", ""))
-    if stars == 0 then
-      exact[l] = true
-    elseif stars == 1 and l:sub(-1) == "*" and #l > 1 then
-      local pre = l:sub(1, -2)
-      local c = pre:sub(1, 1)
-      prefix[c] = prefix[c] or {}
-      table.insert(prefix[c], pre)
-    elseif stars == 1 and l:sub(1, 1) == "*" and #l > 1 then
-      local suf = l:sub(2)
-      local c = suf:sub(-1)
-      suffix[c] = suffix[c] or {}
-      table.insert(suffix[c], suf)
-    else
-      mixed[#mixed + 1] = glob_pattern(l)
-    end
-  end
-  return function(name)
-    local n = name:lower()
-    if n:sub(-4) == ".pub" or ex_set[n] then
-      return false
-    end
-    if exact[n] then
-      return true
-    end
-    local list = prefix[n:sub(1, 1)]
-    if list then
-      for _, pre in ipairs(list) do
-        if n:sub(1, #pre) == pre then
-          return true
-        end
-      end
-    end
-    list = suffix[n:sub(-1)]
-    if list then
-      for _, suf in ipairs(list) do
-        if #n >= #suf and n:sub(-#suf) == suf then
-          return true
-        end
-      end
-    end
-    for _, pat in ipairs(mixed) do
-      if n:match(pat) then
-        return true
-      end
-    end
-    return false
-  end
-end
+--- A matcher for base names (rules.lua: the supervisor tells the same names during the run).
+M.secret_matcher = rules.secret_matcher
 
 local matchers = setmetatable({}, { __mode = "k" })
 
@@ -1358,6 +1312,12 @@ function M.is_secret_name(name, globs, except)
     matchers[globs] = c
   end
   return c.f(name)
+end
+
+--- Is `name` a secret, or a copy an editor makes of one while saving it (`key.pem~`, `.env.swp`)?
+function M.is_secret_copy(name, globs, except)
+  local of = rules.backed_up(name:lower())
+  return M.is_secret_name(name, globs, except) or (of ~= nil and M.is_secret_name(of, globs, except))
 end
 
 --- One walk of the project down to `depth`: every `.git` (dir or file, plus the real gitdirs
@@ -1424,7 +1384,7 @@ local function walk(probes, project, depth, opts)
     for _, e in ipairs(entries) do
       local name, ty = e[1], e[2]
       if ty == "file" or ty == "link" then
-        local hit = opts.secrets and M.is_secret_name(name, opts.secrets, opts.except)
+        local hit = opts.secrets and M.is_secret_copy(name, opts.secrets, opts.except)
         if not hit and #paths > 0 and plast[name:lower()] then
           local full = (dir .. "/" .. name):lower()
           for _, sfx in ipairs(paths) do
@@ -1508,7 +1468,7 @@ local function walk_tree(probes, root, depth, opts, budget)
       local name, ty = e[1], e[2]
       local full = dir .. "/" .. name
       if ty == "file" or ty == "link" then
-        local hit = M.is_secret_name(name, opts.globs, opts.except)
+        local hit = M.is_secret_copy(name, opts.globs, opts.except)
         if not hit and plast[name:lower()] then
           local low = full:lower()
           for _, sfx in ipairs(paths) do
@@ -1558,7 +1518,10 @@ end
 
 -- --------------------------------------------------------------- exceptions
 
-M.EXCEPTION_KINDS = { env = true, unhide = true, writable = true, host = true }
+-- hook, mcp, plugin: something of the user's Claude configuration that runs by itself (agent_config.lua),
+-- named by its definition
+M.EXCEPTION_KINDS = { env = true, unhide = true, writable = true, host = true, hook = true, mcp = true, plugin = true }
+M.AGENT_KINDS = { hook = true, mcp = true, plugin = true }
 
 local function dirname(p)
   local d = p:gsub("/[^/]*$", "")
@@ -1655,6 +1618,12 @@ function M.validate_exception(exc, ctx)
     local ent, why = require("xyno_sandbox.net").parse_entry(v)
     if not ent then
       return false, "not an allowlist host (" .. tostring(why) .. "): " .. v
+    end
+    return true
+  end
+  if M.AGENT_KINDS[exc.kind] then
+    if not v:match("^[^%c]+:%x+$") or #v > 300 then
+      return false, "not a definition of the agent's configuration: " .. v
     end
     return true
   end
@@ -1756,6 +1725,44 @@ function M.claude_share_ok(rel)
   return true
 end
 
+-- ------------------------------------------------------------------ bridge
+
+--- The `bridge` option: { port, lock? } of the editor that starts the agent. The port is the one
+--- loopback port of the host the sandbox may reach (through a forwarder in this Neovim), the lock
+--- file is the one it reads to authenticate there (<config>/ide/<port>.lock, a regular file).
+--- Anything else is refused: neither can be used to reach another port or to show another file.
+--- @return table? bridge, string? why
+function M.validate_bridge(br, lstat_type)
+  local function no(why)
+    return nil, "IDE bridge refused: " .. why
+  end
+  if type(br) ~= "table" then
+    return no("it must be a table { port, lock }")
+  end
+  local port = br.port
+  if type(port) ~= "number" or port ~= math.floor(port) or port < 1024 or port > 65535 then
+    return no("the port must be an integer from 1024 to 65535")
+  end
+  if port == require("xyno_sandbox.net").PORT then
+    return no("port " .. port .. " is the network relay's own")
+  end
+  local lock = br.lock
+  if lock == nil then
+    return { port = port }
+  end
+  if type(lock) ~= "string" or lock:sub(1, 1) ~= "/" then
+    return no("the lock file must be an absolute path")
+  end
+  lock = M.normalize(lock)
+  if not lock:match("/ide/" .. port .. "%.lock$") then
+    return no("the lock file must be <config>/ide/" .. port .. ".lock")
+  end
+  if lstat_type(lock) ~= "file" then
+    return no("there is no lock file " .. lock)
+  end
+  return { port = port, lock = lock }
+end
+
 -- ------------------------------------------------------------------ build
 
 local function resolve_user_path(p, home, project)
@@ -1769,6 +1776,15 @@ end
 
 local function basename(p)
   return p:match("([^/]*)$")
+end
+
+local function sorted_keys(set)
+  local out = {}
+  for k in pairs(set) do
+    out[#out + 1] = k
+  end
+  table.sort(out)
+  return out
 end
 
 -- Project directories that are not a project: the sandbox never mounts them writable and never
@@ -1900,6 +1916,39 @@ function M.build(input)
     }
   end
 
+  -- the IDE bridge of the launcher: one port of this editor's loopback, and its lock file
+  if input.bridge ~= nil then
+    local br, why = M.validate_bridge(input.bridge, lstat_type)
+    if br then
+      plan.bridge = br
+      if plan.net then
+        plan.net.bridge = { port = br.port, sock = plan.net.dir .. "/ide.sock" }
+      end
+    else
+      plan.blocked = why
+    end
+  end
+
+  -- the supervisor (fsguard.lua): new protected names are refused during the run, and every open is
+  -- checked against what is secret or locked, by path (rules.lua), so that a mount a host program
+  -- took away by replacing the file does not uncover it
+  local supervise_names = policy.guard_new ~= false and not at_home
+  local supervise_reads = policy.guard_reads ~= false
+  if aux.guard_dir and (supervise_names or supervise_reads) then
+    plan.supervisor = {
+      dir = aux.guard_dir,
+      script = aux.guard_dir .. "/fsguard.lua",
+      nvim = input.nvim or "nvim",
+      names = supervise_names,
+      reads = supervise_reads,
+      empty_file = aux.guard_dir .. "/empty",
+      empty_dir = aux.guard_dir .. "/emptydir",
+    }
+  elseif input.supervisor_supported == false and supervise_reads then
+    plan.notes[#plan.notes + 1] = "no supervisor on this machine: a hidden file that a program outside replaces"
+      .. " during the run becomes readable"
+  end
+
   -- the agent command
   local cmd = copy_list(input.cmd or {})
   local skip = {}
@@ -1929,7 +1978,7 @@ function M.build(input)
   end
 
   -- applicable exceptions
-  local exc_by = { env = {}, unhide = {}, writable = {}, host = {} }
+  local exc_by = { env = {}, unhide = {}, writable = {}, host = {}, hook = {}, mcp = {}, plugin = {} }
   local vctx = {
     home = home,
     state_dir = input.state_dir,
@@ -1946,6 +1995,8 @@ function M.build(input)
         val = e.value
       elseif e.kind == "host" then
         val = require("xyno_sandbox.net").parse_entry(e.value).text
+      elseif M.AGENT_KINDS[e.kind] then
+        val = e.value
       else
         val = M.normalize(e.value)
       end
@@ -2277,9 +2328,10 @@ function M.build(input)
         end
       end
     end
-    if plan.net and plan.net.nvim and plan.net.nvim:sub(1, 1) == "/" then
-      allow_other(plan.net.nvim, "the network relay's nvim")
-      local real = probes.realpath and probes.realpath(plan.net.nvim)
+    local helper = plan.net and plan.net.nvim or plan.supervisor and plan.supervisor.nvim
+    if helper and helper:sub(1, 1) == "/" then
+      allow_other(helper, "the network relay's nvim")
+      local real = probes.realpath and probes.realpath(helper)
       if real then
         allow_other(real, "the network relay's nvim")
         local bin = dirname(real)
@@ -2322,8 +2374,12 @@ function M.build(input)
   end
   local hseen, unhide_used = {}, {}
   local link_seen = {}
+  local rule_hidden = {} -- paths that stay secret for the whole run, whatever is put there
   local hide
   hide = function(p, why)
+    if not exc_by.unhide[p] then
+      rule_hidden[p] = true
+    end
     -- bwrap cannot mount on a symlink ("Can't mount on symlink destination"): hide what it points to
     -- (a project `.env -> ../secrets/env`, a dotfile manager's `~/.npmrc -> dotfiles/npmrc`). The link
     -- itself stays, and reads the hidden target.
@@ -2390,6 +2446,7 @@ function M.build(input)
   local function hide_creds(base)
     for _, p in ipairs(M.HIDDEN) do
       hide(base .. p, "credentials")
+      hide(base .. p .. "~", "an editor's copy of credentials")
     end
     for _, g in ipairs(M.HIDDEN_GLOBS) do
       for _, p in ipairs(probes.glob(base .. g)) do
@@ -2405,6 +2462,7 @@ function M.build(input)
   -- and their parents, policy.home_allow): ~/dotfiles/bin on $PATH shows ~/dotfiles whole, with
   -- its .ssh, .npmrc and credentials. Hidden by name like the project's secrets; not by content.
   plan.tree_secrets = {}
+  local tree_rule
   if policy.tree_secrets ~= false and (home_mode == "allowlist" or #plan.homes.allow > 0) then
     local trees, tseen = {}, {}
     for _, list in ipairs({ plan.home_allow, plan.homes.allow }) do
@@ -2422,6 +2480,7 @@ function M.build(input)
         texcept[#texcept + 1] = a
       end
     end
+    tree_rule = { roots = trees, globs = tglobs, except = texcept }
     local budget = { dirs = M.TREE_MAX_DIRS }
     local gkey = table.concat(tglobs, ",") .. "|" .. table.concat(texcept, ",")
     for _, t in ipairs(trees) do
@@ -2478,10 +2537,159 @@ function M.build(input)
     end
   end
 
-  -- ~/.claude.json: a private copy
+  -- the directory stands for another project (a session's git worktree of it): the agent reads that
+  -- project's memory as a session in the project would, read-only; not its transcripts
+  local identity = type(input.identity) == "string" and input.identity ~= project and input.identity or nil
+  if identity and claude_minimal then
+    local mem = home .. "/.claude/projects/" .. claude_project_name(identity) .. "/memory"
+    if exists(mem) then
+      plan.claude.shared[#plan.claude.shared + 1] = { path = mem, why = "the project's agent memory" }
+    end
+  end
+
+  -- The user's own configuration (setup claude_config, agent_config.lua): shown read-only, secrets
+  -- hidden inside it; what runs by itself only once approved.
   local cj = home .. "/.claude.json"
-  if exists(cj) and aux.claude_json then
-    plan.claude_json = { src = cj, copy = aux.claude_json, project = project }
+  local configured = claude_minimal and cfg.claude_config == true and probes.read ~= nil
+  if configured then
+    local function decode(path)
+      local text = probes.read(path)
+      local ok, v = pcall(vim.json.decode, text or "", { luanil = { object = true, array = true } })
+      return ok and type(v) == "table" and v or nil
+    end
+    local function is_secret(name, value)
+      return #M.scrub_names({ [name] = value }, false, policy.scrub) > 0
+        or #require("xyno_sandbox.scan").text(value) > 0
+    end
+    local explicit = {}
+    for _, sh in ipairs(plan.claude.shared) do
+      explicit[sh.path] = true
+    end
+    local dot = home .. "/.claude"
+    local settings = decode(dot .. "/settings.json")
+    local real_project = probes.realpath(project) or project
+    local keys = { project }
+    if real_project ~= project then
+      keys[#keys + 1] = real_project
+    end
+    if identity then
+      keys[#keys + 1] = identity
+      local real_identity = probes.realpath(identity) or identity
+      if real_identity ~= identity then
+        keys[#keys + 1] = real_identity
+      end
+    end
+    local items = agent_config.items({
+      settings = settings,
+      claude_json = decode(cj),
+      installed = decode(dot .. "/plugins/installed_plugins.json"),
+      project_keys = keys,
+      read = probes.read,
+      exists = probes.exists,
+      is_secret = is_secret,
+    })
+    local approved = {}
+    for _, e in ipairs(plan.exceptions) do
+      if M.AGENT_KINDS[e.kind] then
+        approved[e.kind .. " " .. e.value] = true
+      end
+    end
+    for _, it in ipairs(items) do
+      it.approved = approved[it.kind .. " " .. it.id] == true
+    end
+    plan.claude.config = { items = items, approved = approved, hidden = {}, project_keys = keys }
+    if settings and aux.claude_settings and not explicit[dot .. "/settings.json"] then
+      plan.claude.config.settings = {
+        src = dot .. "/settings.json",
+        copy = aux.claude_settings,
+        data = agent_config.settings(settings, items, approved, is_secret),
+      }
+    end
+    -- files and directories shown as they are; what looks like a secret inside them is hidden
+    local globs = vim.list_extend(copy_list(M.PROJECT_SECRET_GLOBS), policy.secret_files or {})
+    local except = copy_list(M.PROJECT_SECRET_EXCEPT)
+    for _, a in ipairs(policy.secret_allow or {}) do
+      if not a:find("/", 1, true) then
+        except[#except + 1] = a
+      end
+    end
+    local forbidden = {}
+    for _, rel in ipairs(M.HIDDEN) do
+      forbidden[#forbidden + 1] = home .. rel
+    end
+    local shown, budget = {}, { dirs = M.TREE_MAX_DIRS }
+    local function hidden_in_config(path, kind, why)
+      plan.claude.config.hidden[#plan.claude.config.hidden + 1] = { path = path, kind = kind, why = why }
+      if kind == "file" then
+        plan.needs.empty_file = aux.empty
+      end
+    end
+    local function show(path, as_tree)
+      if shown[path] or explicit[path] then
+        return
+      end
+      shown[path] = true
+      plan.claude.shared[#plan.claude.shared + 1] = { path = path, why = "your configuration (claude_config)" }
+      if not as_tree then
+        return
+      end
+      local found = walk_tree(probes, path, M.TREE_DEPTH, { globs = globs, except = except }, budget)
+      local seen_hidden = {}
+      for _, sec in ipairs(found) do
+        seen_hidden[sec.path] = true
+        if lstat_type(sec.path) ~= "link" then
+          hidden_in_config(sec.path, sec.kind == "dir" and "dir" or "file", "a secret name in your configuration")
+        end
+      end
+      local sc = probes.scan_project and probes.scan_project(path, { content = true }) or {}
+      for _, h in ipairs(sc.hits or {}) do
+        if not seen_hidden[h.path] then
+          hidden_in_config(h.path, "file", "looks like a " .. h.kind)
+        end
+      end
+    end
+    local names = vim.list_extend({}, agent_config.SHARED)
+    for _, it in ipairs(items) do
+      if it.kind == "hook" and it.approved then
+        names[#names + 1] = agent_config.HOOK_SCRIPTS -- the scripts an approved hook runs
+        break
+      end
+    end
+    for _, name in ipairs(names) do
+      local path = dot .. "/" .. name
+      local ty = exists(path) and probes.stat_type(path)
+      if ty == "file" then
+        local text = probes.read(path)
+        if text and #require("xyno_sandbox.scan").text(text) == 0 then
+          show(path, false)
+        else
+          plan.notes[#plan.notes + 1] = path .. " is not shown: it holds a token or is too large"
+        end
+      elseif ty == "directory" then
+        show(path, true)
+        -- entries that are links to elsewhere (dotfiles): their targets too, never a credential path
+        for _, e in ipairs(probes.list(path)) do
+          if e[2] == "link" then
+            local real = probes.realpath(path .. "/" .. e[1])
+            local ok = real and real ~= home and not inside(home, real) and not inside(real, dot)
+            for _, f in ipairs(forbidden) do
+              ok = ok and not inside(real, f) and not inside(f, real)
+            end
+            if ok and inside(real, home) then
+              show(real, probes.stat_type(real) == "directory")
+            end
+          end
+        end
+      end
+    end
+  end
+
+  -- ~/.claude.json: a private copy
+  if aux.claude_json and (exists(cj) or configured) then
+    plan.claude_json = { src = cj, copy = aux.claude_json, project = project, identity = identity }
+    if configured then
+      plan.claude_json.approved = plan.claude.config.approved
+    end
     plan.needs.claude_json = plan.claude_json
   end
 
@@ -2502,6 +2710,7 @@ function M.build(input)
     end
   end
   local w = { gits = {}, members = {}, secrets = {}, links = {}, truncated = false }
+  local secret_rule
   if not shared then
     local want_secrets = policy.project_secrets ~= false and not at_home
     local globs, except
@@ -2513,6 +2722,9 @@ function M.build(input)
           except[#except + 1] = a
         end
       end
+    end
+    if want_secrets then
+      secret_rule = { globs = globs, except = except }
     end
     w = walk(probes, project, tonumber(policy.scan_depth) or M.SCAN_DEPTH, {
       secrets = globs,
@@ -3034,6 +3246,14 @@ function M.build(input)
       if sh then
         drop[e] = ("no effect: %s is mounted read-only afterwards and wins over a writable %s"):format(sh, e.value)
       end
+    elseif M.AGENT_KINDS[e.kind] then
+      local found = false
+      for _, it in ipairs(plan.claude.config and plan.claude.config.items or {}) do
+        found = found or (it.kind == e.kind and it.id == e.value)
+      end
+      if not found then
+        drop[e] = "no such definition in your configuration (changed or removed: approve the new one)"
+      end
     elseif e.kind == "unhide" and not unhide_used[e.value] then
       drop[e] = "the policy does not hide " .. e.value .. " (nothing to show)"
     end
@@ -3176,6 +3396,137 @@ function M.build(input)
       plan.needs.git_configs = plan.git_configs
       plan.needs.git_pins = plan.git_pins
     end
+  end
+
+  if plan.supervisor and plan.supervisor.reads then
+    local bases = { home }
+    for owner in pairs(other_owner) do
+      bases[#bases + 1] = owner
+    end
+    local globs_at = {}
+    -- the credential paths, also those that do not exist yet. (~/.claude is the agent's own
+    -- throw-away directory in the allowlist view: nothing of the host's can appear there.)
+    for _, base in ipairs(bases) do
+      for _, rel in ipairs(M.HIDDEN) do
+        if not (claude_minimal and rel:find("^/%.claude/")) then
+          rule_hidden[base .. rel] = true
+        end
+      end
+      for _, g in ipairs(M.HIDDEN_GLOBS) do
+        if g:find("*", 1, true) then
+          local dir, pattern = g:match("^(.*)/([^/]+)$")
+          globs_at[#globs_at + 1] = { dir = base .. dir, pattern = pattern }
+        else
+          rule_hidden[base .. g] = true
+        end
+      end
+    end
+    if cargo_home and cargo_home ~= home .. "/.cargo" then
+      rule_hidden[cargo_home .. "/credentials"] = true
+      rule_hidden[cargo_home .. "/credentials.toml"] = true
+    end
+    for _, p in ipairs(policy.hidden or {}) do
+      local rp = resolve_user_path(p, home, project)
+      if rp then
+        rule_hidden[rp] = true
+      end
+    end
+    for _, h in ipairs(plan.hidden) do
+      rule_hidden[h.path] = true
+    end
+    local config_trees = {}
+    if plan.claude.config then
+      for _, h in ipairs(plan.claude.config.hidden) do
+        rule_hidden[h.path] = true
+      end
+      for _, sh in ipairs(plan.claude.shared) do
+        if probes.stat_type(sh.path) == "directory" then
+          config_trees[#config_trees + 1] = sh.path
+        end
+      end
+      if #config_trees > 0 then
+        tree_rule = tree_rule
+          or {
+            roots = {},
+            globs = vim.list_extend(copy_list(M.PROJECT_SECRET_GLOBS), policy.secret_files or {}),
+            except = vim.list_extend(copy_list(M.PROJECT_SECRET_EXCEPT), policy.secret_allow or {}),
+          }
+      end
+    end
+    local shown = {}
+    for p in pairs(unhide_used) do
+      shown[#shown + 1] = p
+    end
+    for _, e in ipairs(plan.exceptions) do
+      if e.kind == "unhide" then
+        rule_hidden[e.value] = nil
+        if not unhide_used[e.value] then
+          shown[#shown + 1] = e.value
+        end
+      end
+    end
+    table.sort(shown)
+    local locked, lseen = {}, {}
+    local configs = {}
+    local function lockrule(p)
+      if p and not lseen[p] then
+        lseen[p] = true
+        locked[#locked + 1] = p
+      end
+    end
+    for _, r in ipairs(plan.readonly) do
+      lockrule(r.path)
+    end
+    for _, m in ipairs(plan.masks) do
+      lockrule(m.path)
+    end
+    for _, g in ipairs(plan.guard_files) do
+      lockrule(g.path)
+    end
+    for _, g in ipairs(plan.git_pins) do
+      lockrule(g.src)
+    end
+    for _, g in ipairs(plan.git_configs) do
+      lockrule(g.src)
+      configs[#configs + 1] = g.src
+    end
+    local hidden = sorted_keys(rule_hidden)
+    local secrets
+    if secret_rule then
+      local allow = {}
+      for a in pairs(rel_allow) do
+        allow[#allow + 1] = a
+      end
+      table.sort(allow)
+      secrets = {
+        globs = secret_rule.globs,
+        except = secret_rule.except,
+        dirs = M.PROJECT_SECRET_DIRS,
+        paths = M.PROJECT_SECRET_PATHS,
+        allow = allow,
+        skip = sorted_keys(M.SCAN_SKIP),
+        depth = tonumber(policy.scan_depth) or M.SCAN_DEPTH,
+      }
+    end
+    plan.supervisor.rules = {
+      project = project,
+      since = input.now,
+      secrets = secrets,
+      trees = vim.list_extend(vim.list_extend({}, tree_rule and tree_rule.roots or {}), config_trees),
+      tree = tree_rule and {
+        globs = tree_rule.globs,
+        except = tree_rule.except,
+        dirs = M.TREE_SECRET_DIRS,
+        paths = M.PROJECT_SECRET_PATHS,
+        skip = sorted_keys(M.TREE_SKIP),
+        depth = M.TREE_DEPTH,
+      } or nil,
+      hidden = hidden,
+      globs = globs_at,
+      shown = shown,
+      locked = locked,
+      configs = configs,
+    }
   end
 
   -- cwd inside the project, else the project
@@ -3340,6 +3691,23 @@ function M.ops(plan)
     for _, sh in ipairs(cl.shared) do
       add("claude", sh.why .. ", read-only", "--ro-bind", sh.path, sh.path)
     end
+    local own = cl.config
+    if own and own.settings then
+      add(
+        "claude",
+        "your settings without credentials and without what you did not approve, read-only",
+        "--ro-bind",
+        own.settings.copy,
+        own.settings.src
+      )
+    end
+    for _, h in ipairs(own and own.hidden or {}) do
+      if h.kind == "dir" then
+        add("claude", h.why .. ": hidden", "--tmpfs", h.path)
+      else
+        add("claude", h.why .. ": hidden", "--ro-bind", plan.empty_file, h.path)
+      end
+    end
   end
   if plan.claude_json then
     add("claude_json", "private copy of the agent's user config", "--bind", plan.claude_json.copy, plan.claude_json.src)
@@ -3391,6 +3759,23 @@ function M.ops(plan)
   for _, p in ipairs(plan.ephemeral or {}) do
     add("ephemeral", "claude sources these before running commands", "--tmpfs", p)
   end
+  local br = plan.bridge
+  if br and br.lock then
+    -- after every other mount: whatever showed the ide directory before is covered
+    local dir = br.lock:match("^(.*)/[^/]+$")
+    add("ide", "no other editor's lock file", "--tmpfs", dir)
+    add("ide", "this editor's lock file (its port and token), read-only", "--ro-bind", br.lock, br.lock)
+    add("ide", "nothing can be added next to it", "--remount-ro", dir)
+  end
+  if plan.supervisor then
+    add(
+      "names",
+      "the program that hands the naming and opening calls to the supervisor outside",
+      "--ro-bind",
+      plan.supervisor.dir,
+      plan.supervisor.dir
+    )
+  end
   if plan.net then
     local n = plan.net
     -- the only way out: the proxy's socket directory (read-only), reached through the relay on the
@@ -3400,8 +3785,11 @@ function M.ops(plan)
     for _, name in ipairs({ "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy" }) do
       add("setenv", "route through the local relay", "--setenv", name, url)
     end
-    add("setenv", "no direct connections", "--setenv", "NO_PROXY", "")
-    add("setenv", "no direct connections", "--setenv", "no_proxy", "")
+    -- with an IDE bridge the loopback is not sent to the proxy: nothing but the relay's listeners is
+    -- there, the sandbox's network namespace is its own
+    local direct = n.bridge and "127.0.0.1,localhost" or ""
+    add("setenv", "no direct connections", "--setenv", "NO_PROXY", direct)
+    add("setenv", "no direct connections", "--setenv", "no_proxy", direct)
   end
   return ops
 end
@@ -3431,11 +3819,21 @@ function M.argv(plan, gated)
   end
   vim.list_extend(a, { "--chdir", plan.chdir, "--" })
   if gated then
-    vim.list_extend(a, { "/bin/sh", "-c", M.GATE_SCRIPT, "xyno-gate", "@xyno-gate-fd@", "/proc/1/status", "/proc/self/status" })
+    vim.list_extend(
+      a,
+      { "/bin/sh", "-c", M.GATE_SCRIPT, "xyno-gate", "@xyno-gate-fd@", "/proc/1/status", "/proc/self/status" }
+    )
   end
   if plan.net then
     local n = plan.net
     vim.list_extend(a, { "sh", "-c", M.NET_SCRIPT, "xyno-net", n.nvim, n.dir, tostring(n.port) })
+  end
+  -- last before the agent: what it starts is supervised, the gate and the relay are not (the relay
+  -- makes itself untraceable)
+  local g = gated and plan.supervisor
+  if g then
+    vim.list_extend(a, { g.nvim, "-u", "NONE", "-i", "NONE", "--headless", "-l", g.script })
+    vim.list_extend(a, { "xyno-install", "@xyno-guard-fd@", g.reads and "reads" or "names", "--" })
   end
   return vim.list_extend(a, cmd)
 end
