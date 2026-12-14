@@ -208,6 +208,71 @@ describe("a hidden file that the host replaces during the run", function()
     no_leaks(report)
   end)
 
+  it("a secret's path the host empties for a moment cannot be taken by a file of the agent's", function()
+    -- the agent's own files stay readable to it: one it made in the gap, and that the host then writes
+    -- the secret into, would hand the secret over
+    local project = project_with_secrets()
+    local token = "ghp_" .. ("a1B2c3D4e5"):rep(4)
+    write(project .. "/config/settings.yml", "TOPSECRET: " .. token .. "\n")
+    local paths = { ".env", "config/settings.yml", "late.pem" }
+    local script = [==[
+w=$1
+: > "$w/up"
+while [ ! -e "$w/late" ]; do sleep 0.01; done
+cat .env config/settings.yml late.pem # late.pem: made by the host during the run, seen by the agent
+: > "$w/ready"
+while [ ! -e "$w/gone" ]; do sleep 0.01; done
+echo mine > own.pem
+for p in .env config/settings.yml late.pem; do
+  (: > "$p") 2>/dev/null && echo "made $p"
+  mkdir "$p" 2>/dev/null && echo "mkdir $p"
+  ln -s own.pem "$p" 2>/dev/null && echo "symlink $p"
+  ln own.pem "$p" 2>/dev/null && echo "link $p"
+  cp own.pem t.pem && mv t.pem "$p" 2>/dev/null && echo "moved $p"
+done
+: > "$w/tried"
+while [ ! -e "$w/go" ]; do sleep 0.01; done
+cat .env config/settings.yml late.pem
+echo new > fresh.pem && cat fresh.pem # a secret's name nobody held is still the agent's to make
+]==]
+    local work = project .. "/work"
+    vim.fn.mkdir(work, "p")
+    H.need_sandbox()
+    local argv, err, h = sb.wrap({ "sh", "-c", script, "sh", work }, project, H.tmpdir())
+    H.ok(argv, err)
+    local job = vim.system(argv, { cwd = project, text = true })
+    local function reached(name)
+      return vim.wait(60000, function()
+        return uv.fs_stat(work .. "/" .. name) ~= nil
+      end, 5)
+    end
+    local ok = reached("up")
+    if ok then
+      write(project .. "/late.pem", "TOPSECRET late\n")
+      write(work .. "/late", "")
+      ok = reached("ready")
+    end
+    if ok then
+      for _, p in ipairs(paths) do
+        uv.fs_unlink(project .. "/" .. p)
+      end
+      write(work .. "/gone", "")
+      ok = reached("tried")
+    end
+    if ok then
+      for _, p in ipairs(paths) do
+        write(project .. "/" .. p, "TOPSECRET written in place\n")
+      end
+    end
+    write(work .. "/late", "")
+    write(work .. "/gone", "")
+    write(work .. "/go", "")
+    local r = job:wait(120000)
+    h.release()
+    H.ok(ok, "the agent stopped early: " .. r.stderr)
+    H.eq("new\n", r.stdout, r.stderr)
+  end)
+
   it("credentials in $HOME, allowlist view: inside the trees that are shown", function()
     local project = H.tmpdir()
     local cargo = HOME .. "/.cargo"

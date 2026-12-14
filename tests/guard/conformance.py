@@ -184,7 +184,14 @@ show("many threads", lambda: (
     len([x for x in os.listdir(".") if x.startswith("thr-")]),
 )[1])
 show("forks", lambda: (subprocess.run("for i in $(seq 1 100); do mkdir -p tree/$i/a; echo $i > tree/$i/a/f; done", shell=True), sum(len(f) for _, _, f in os.walk("tree")))[1])
-show("tar", lambda: (subprocess.run("tar -C tree -cf tree.tar . && mkdir un && tar -C un -xf tree.tar", shell=True, check=True), read("un/7/a/f"))[1])
+def tar():
+    r = subprocess.run("tar -C tree -cf tree.tar . && mkdir un && tar -C un -xf tree.tar", shell=True, capture_output=True)
+    if r.returncode != 0:  # what tar said, on the report's one line
+        return "exit %d: %s" % (r.returncode, r.stderr.decode("latin1")[-600:].replace("\n", " / "))
+    return read("un/7/a/f")
+
+
+show("tar", tar)
 show("rm and recreate", lambda: (shutil.rmtree("tree"), os.mkdir("tree"), sorted(os.listdir("tree")))[2])
 show("umask 077", lambda: (os.umask(0o077), create("private"), os.mkdir("privdir"), mode("private"), mode("privdir"), os.umask(0o027))[3:5])
 

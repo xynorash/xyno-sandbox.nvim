@@ -853,6 +853,7 @@ function Guard:hidden(path, st)
   if covering(anchor == path and st or stat(AT_FDCWD, anchor), anchor) then
     return nil
   end
+  self.rules.hold(anchor) -- a host file the mounts do not cover: its path stays the host's
   return anchor
 end
 
@@ -866,14 +867,18 @@ function Guard:unlocked(path)
   return not (st and st.mount_root)
 end
 
---- May something new get the path `path`? (An errno, or nil.) Not below a lock whose mount is gone, and
---- not inside a secret directory that is no longer the empty one of the run.
+--- May something new get the path `path`? (An errno, or nil.) Not below a lock whose mount is gone, not
+--- where the host keeps a secret whose file is away, and not inside a secret directory that is no longer
+--- the empty one of the run.
 function Guard:no_room(path)
   if not self.rules or not path then
     return nil
   end
   if self:unlocked(path) then
     return EROFS
+  end
+  if self.rules.held(path) then
+    return EACCES
   end
   local anchor = self.rules.secret(path, false)
   if anchor and anchor ~= path then
@@ -1013,6 +1018,9 @@ function Guard:moves(from, to)
         end
         if self:hidden(from .. sub, st) then
           return EBUSY
+        end
+        if self.rules.held(to .. sub) and not there(AT_FDCWD, to .. sub) then
+          return EACCES
         end
         if not st.link and self.rules.secret(to .. sub, st.dir) then
           found[#found + 1] = st

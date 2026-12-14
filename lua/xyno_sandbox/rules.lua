@@ -240,6 +240,8 @@ function M.new(cfg)
   local project = cfg.project
   local hidden, shown = set_of(cfg.hidden), set_of(cfg.shown)
   local locked, configs = set_of(cfg.locked), set_of(cfg.configs)
+  -- where the host keeps (or kept) a secret: what was hidden at the launch, and what was seen since
+  local held = set_of(cfg.hidden)
   local project_rule, tree_rule = name_rule(cfg.secrets), name_rule(cfg.tree)
   local globs = {}
   for _, g in ipairs(cfg.globs or {}) do
@@ -304,6 +306,18 @@ function M.new(cfg)
     return nil
   end
 
+  --- A secret of the host was seen at `path` during the run.
+  function R.hold(path)
+    held[path] = true
+  end
+
+  --- Is `path`, or a directory above it, a place the host keeps (or kept) a secret? Nothing of the
+  --- agent's may be made there while the host's file is away: what the agent makes stays readable to it,
+  --- so a secret the host then writes into that file would be handed over.
+  function R.held(path)
+    return covered(held, path) ~= nil and not covered(shown, path)
+  end
+
   --- The locked path that `path` is or lies below, or nil.
   function R.locked(path)
     return covered(locked, path)
@@ -320,7 +334,7 @@ function M.new(cfg)
     if covered(shown, path) then
       return false
     end
-    for _, set in ipairs({ hidden, locked }) do
+    for _, set in ipairs({ hidden, locked, held }) do
       for p in pairs(set) do
         if p == path or below(p, path) then
           return true
@@ -365,7 +379,7 @@ function M.new(cfg)
 
   --- A directory was renamed (by the agent): what was listed below it is now below its new path.
   function R.moved(from, to)
-    for _, set in ipairs({ hidden, locked, configs, shown }) do
+    for _, set in ipairs({ hidden, locked, held, configs, shown }) do
       local add = {}
       for p in pairs(set) do
         local rel = below(p, from)
