@@ -4,12 +4,14 @@ argv: WORK SECRET... . Reads every SECRET in a tight loop, by several ways, unti
 "ready" is written after the first round. Anything read that holds TOPSECRET is a leak."""
 
 import ctypes
+import faulthandler
 import json
 import mmap
 import os
 import struct
 import sys
 
+faulthandler.enable()  # a signal (SIGBUS of a shrunk mapping) says where it struck
 work, paths = sys.argv[1], sys.argv[2:]
 reads, rounds, leaks = 0, 0, {}
 
