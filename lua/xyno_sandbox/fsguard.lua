@@ -12,8 +12,10 @@
 -- private copy of its arguments, and only its result goes back:
 --   mkdir mknod symlink link rename unlink rmdir truncate (all forms), and every open but O_PATH (which
 --   cannot read or write; a later open of its /proc/self/fd entry is one more open).
--- openat2 and io_uring_setup answer ENOSYS (their arguments are in memory the filter cannot read),
--- so programs fall back to openat; the x32 ABI and uselib are refused.
+-- openat2 is performed here too, always (its flags are in memory the filter cannot read), with its
+-- RESOLVE_* limits kept by the walk: not every program falls back to openat (GNU tar of Ubuntu 26.04
+-- could not extract a directory). io_uring_setup answers ENOSYS, so programs fall back to plain calls;
+-- the x32 ABI and uselib are refused.
 --
 -- The call is performed in the sandbox's own view: path resolution starts at its root, its working
 -- directory or its descriptor (/proc/TID/...), so its mounts apply (read-only stays read-only); an
@@ -248,6 +250,8 @@ local EINTR, EBUSY, EXDEV, EISDIR, EROFS = 4, 16, 18, 21, 30
 local O_NONBLOCK, O_TMPFILE_BIT = 0x800, 0x400000
 local AT_REMOVEDIR, AT_EMPTY_PATH, AT_NOFOLLOW = 0x200, 0x1000, 0x100
 local RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, SYS_OPENAT2 = 2, 4, 437
+local RESOLVE_NO_XDEV, RESOLVE_BENEATH, RESOLVE_IN_ROOT, RESOLVE_CACHED = 1, 8, 16, 32
+local EFAULT, E2BIG, EAGAIN = 14, 7, 11
 local resolve_how = nil -- made once, below
 local TMPFS_MAGIC, MOUNT_ROOT = 0x01021994, 0x2000
 local WALK_MAX = 20000 -- entries of a renamed directory looked at; a larger one is moved by copying (EXDEV)
@@ -259,9 +263,9 @@ G.supported = HOST ~= nil
 
 -- ------------------------------------------------------------------ filter
 
---- The seccomp program: notify the naming calls and the opens (all but O_PATH; only those with O_CREAT
---- when `reads` is false), ENOSYS for the calls whose arguments it cannot see, and for any other
---- architecture than this machine's two.
+--- The seccomp program: notify the naming calls, openat2 and the opens (all but O_PATH; only those with
+--- O_CREAT when `reads` is false), ENOSYS for io_uring and for any other architecture than this machine's
+--- two.
 local function program(reads)
   local insns, labels = {}, {}
   local function emit(code, k, jt, jf)
@@ -279,7 +283,7 @@ local function program(reads)
     if arch == X86_64 then
       emit(JGE, 0x40000000, "nosys", nil) -- x32
     end
-    emit(JEQ, t.openat2, "nosys", nil)
+    emit(JEQ, t.openat2, "notify", nil) -- the flags are behind a pointer: every one
     emit(JEQ, t.io_uring_setup, "nosys", nil)
     if t.uselib then
       emit(JEQ, t.uselib, "nosys", nil)
@@ -499,7 +503,7 @@ end
 local stx = ffi.new("xg_stx")
 local function stat(dirfd, path)
   local flags = AT_NOFOLLOW + (path == "" and AT_EMPTY_PATH or 0)
-  if C.syscall(HOST.statx, ffi.new("long", dirfd), path, ffi.new("long", flags), ffi.new("long", 0xfff), stx) ~= 0 then
+  if C.syscall(HOST.statx, ffi.new("long", dirfd), path, ffi.new("long", flags), ffi.new("long", 0x1fff), stx) ~= 0 then
     return nil, errno()
   end
   local kind = bit.band(stx.mode, 0xf000)
@@ -513,6 +517,7 @@ local function stat(dirfd, path)
     ctime = tonumber(stx.ctime.sec),
     mount_root = bit.band(tonumber(stx.attributes % 0x100000000), MOUNT_ROOT) ~= 0,
     born = bit.band(stx.mask, 0x800) ~= 0,
+    mnt = tonumber(stx.spare[0]), -- stx_mnt_id
     major = stx.dev_major,
     minor = stx.dev_minor,
     ino = stx.ino,
@@ -577,6 +582,60 @@ end
 local Walk = {}
 Walk.__index = Walk
 
+--- Is one of the RESOLVE_* limits of this walk (an openat2's; none otherwise) set?
+function Walk:limited(flag)
+  return bit.band(rawget(self, "scope") or 0, flag) ~= 0
+end
+
+--- RESOLVE_NO_XDEV: `fd` (taken over) on the mount the walk started on, else EXDEV.
+function Walk:same_mount(fd, e)
+  local mnt = rawget(self, "mnt")
+  if fd and mnt then
+    local st = stat(fd, "")
+    if not st or st.mnt ~= mnt then
+      close(fd)
+      return nil, EXDEV
+    end
+  end
+  return fd, e
+end
+
+--- Keep the RESOLVE_* limits `scope` of an openat2 whose path starts at `base` (nil: at the root). An
+--- errno when they cannot be kept.
+function Walk:limit(scope, base, path)
+  if bit.band(scope, RESOLVE_CACHED) ~= 0 then
+    return EAGAIN -- "not from the cache": the caller asks again without it
+  end
+  self.scope = scope
+  if bit.band(scope, RESOLVE_BENEATH + RESOLVE_IN_ROOT) ~= 0 then
+    -- the caller's directory is the root of this walk (the reply closes it)
+    local root, e = open_at(base, ".", O_PATH)
+    if not root then
+      return e
+    end
+    rawset(self, "root", root)
+  end
+  if bit.band(scope, RESOLVE_NO_XDEV) ~= 0 then
+    local from = (not base or path:sub(1, 1) == "/") and self.root or base
+    local st, e = stat(from, "")
+    if not st then
+      return e
+    end
+    self.mnt = st.mnt
+  end
+end
+
+--- May a link of the kernel's own (/proc/PID/fd/N, cwd, ...), at `path`, be followed? An errno if not.
+function Walk:magic(path)
+  if self:limited(RESOLVE_NO_MAGICLINKS + RESOLVE_NO_SYMLINKS) then
+    return ELOOP
+  elseif self:limited(RESOLVE_BENEATH + RESOLVE_IN_ROOT) then
+    return EXDEV
+  elseif not self.guard:proc_allowed(path, self.who, false) then
+    return EACCES
+  end
+end
+
 --- One step from directory `cur` (kept by the caller) into `name`: the new descriptor, links followed.
 function Walk:step(cur, name, depth)
   if name == "" or name == "." then
@@ -584,9 +643,12 @@ function Walk:step(cur, name, depth)
   end
   if name == ".." then
     if same(cur, self.root) then
+      if self:limited(RESOLVE_BENEATH) then
+        return nil, EXDEV
+      end
       return open_at(cur, ".", O_PATH)
     end
-    return open_at(cur, "..", O_PATH)
+    return self:same_mount(open_at(cur, "..", O_PATH))
   end
   local fd, e = open_at(cur, name, bit.bor(O_PATH, HOST.O_NOFOLLOW))
   if not fd then
@@ -594,9 +656,12 @@ function Walk:step(cur, name, depth)
   end
   local st = stat(fd, "")
   if not st or not st.link then
-    return fd
+    return self:same_mount(fd)
   end
   close(fd)
+  if self:limited(RESOLVE_NO_SYMLINKS) then
+    return nil, ELOOP
+  end
   if on_proc(cur) then
     if name == "self" then
       return self:steps(cur, { self.who.nstgid }, depth)
@@ -605,10 +670,11 @@ function Walk:step(cur, name, depth)
     end
     local at = self.guard:path_of(cur)
     if at ~= "/proc" then -- a link of the kernel's own (/proc/PID/fd/N, cwd, ...)
-      if not self.guard:proc_allowed(at .. "/" .. name, self.who, false) then
-        return nil, EACCES
+      local why = self:magic(at .. "/" .. name)
+      if why then
+        return nil, why
       end
-      return open_at(cur, name, O_PATH)
+      return self:same_mount(open_at(cur, name, O_PATH))
     end
     -- /proc/mounts, /proc/net: ordinary links to self/..., followed below
   end
@@ -620,12 +686,15 @@ function Walk:step(cur, name, depth)
   if not target then
     return nil, why
   end
+  if target:sub(1, 1) == "/" and self:limited(RESOLVE_BENEATH) then
+    return nil, EXDEV
+  end
   local parts = vim.split(target, "/", { plain = true })
   return self:steps(target:sub(1, 1) == "/" and self.root or cur, parts, depth)
 end
 
 function Walk:steps(from, parts, depth)
-  local cur, e = open_at(from, ".", O_PATH)
+  local cur, e = self:same_mount(open_at(from, ".", O_PATH))
   if not cur then
     return nil, e
   end
@@ -654,6 +723,9 @@ function Walk:parent(base, path)
   elseif last == "." or last == ".." then
     parts[#parts + 1], last = last, "." -- ".." never goes to the kernel: it stops at the sandbox's root here
   end
+  if path:sub(1, 1) == "/" and self:limited(RESOLVE_BENEATH) then
+    return nil, EXDEV
+  end
   local from = path:sub(1, 1) == "/" and self.root or base
   local dir, e = self:steps(from, parts, { n = 0 })
   if not dir then
@@ -678,11 +750,16 @@ function Walk:object(base, path, nofollow, directory)
     local st = fd and stat(fd, "")
     if st and st.link and not nofollow and i <= 40 then
       close(fd)
+      if self:limited(RESOLVE_NO_SYMLINKS) then
+        close(dir)
+        return nil, ELOOP
+      end
       local at = on_proc(dir) and self.guard:path_of(dir)
       if at and at ~= "/proc" then
-        if not self.guard:proc_allowed(at .. "/" .. name, self.who, false) then
+        local why = self:magic(at .. "/" .. name)
+        if why then
           close(dir)
-          return nil, EACCES
+          return nil, why
         end
         fd, e = open_at(dir, name, O_PATH)
         st = fd and stat(fd, "")
@@ -719,7 +796,7 @@ function Walk:object(base, path, nofollow, directory)
       return nil, ENOTDIR
     end
     do
-      return fd
+      return self:same_mount(fd)
     end
     ::continue::
   end
@@ -1326,10 +1403,34 @@ end
 --- open. Returns errno, or 0 and the descriptor to hand over, or "forked".
 function OPS.open(self, w, c)
   local flags = c.flags
+  if c.resolve then -- openat2
+    local e = w:limit(c.resolve, c.base, c.path)
+    if e then
+      return e
+    end
+  end
   if bit.band(flags, O_CREAT) == 0 then
-    local obj, e = self:resolve(w, c, c.path, flags)
+    local obj, e
+    if c.resolve then
+      local nofollow, directory = bit.band(flags, HOST.O_NOFOLLOW) ~= 0, bit.band(flags, HOST.O_DIRECTORY) ~= 0
+      obj, e = w:object(c.base, c.path, nofollow, directory)
+    else
+      obj, e = self:resolve(w, c, c.path, flags)
+    end
     if not obj then
       return e
+    end
+    if bit.band(flags, O_PATH) ~= 0 then
+      -- the kernel hands no O_PATH descriptor over (SECCOMP_IOCTL_NOTIF_ADDFD: EBADF). A directory, the
+      -- one kind programs hold this way to work below (openat, mkdirat), is opened for reading instead,
+      -- judged like any open; for the rest, and a directory that cannot be read, ENOSYS as before
+      local st = stat(obj, "")
+      if not st or not st.dir then
+        close(obj)
+        return ENOSYS
+      end
+      local e2, fd = self:deliver(w, c, obj, bit.bor(bit.band(flags, bit.bnot(O_PATH)), HOST.O_DIRECTORY))
+      return e2 == EACCES and ENOSYS or e2, fd
     end
     return self:deliver(w, c, obj, flags)
   end
@@ -1350,6 +1451,10 @@ function OPS.open(self, w, c)
       found = stat(dir, name)
       if not follow or not found or not found.link then
         break
+      end
+      if w:limited(RESOLVE_NO_SYMLINKS) then
+        close(dir)
+        return ELOOP
       end
       if on_proc(dir) and self:path_of(dir) ~= "/proc" then
         -- the kernel's own link: what it leads to is judged like any open
@@ -1385,7 +1490,7 @@ function OPS.open(self, w, c)
       end
       local obj
       if not e then
-        obj, e = open_at(dir, name, bit.bor(O_PATH, HOST.O_NOFOLLOW))
+        obj, e = w:same_mount(open_at(dir, name, bit.bor(O_PATH, HOST.O_NOFOLLOW)))
       end
       close(dir)
       if not obj then
@@ -1451,6 +1556,32 @@ function OPS.truncate(self, w, c)
 end
 
 -- ---- one notification
+
+--- openat2's `struct open_how` (`size` bytes at `addr` of thread `tid`), judged by the kernel itself:
+--- with an empty path it says what is wrong with the structure, or else ENOENT. Returns the three values.
+function Guard:open_how(tid, addr, size)
+  if size < 24 then
+    error(EINVAL, 0)
+  elseif size > 4096 then
+    error(E2BIG, 0)
+  end
+  local buf = ffi.new("char[?]", size)
+  local here, there_ = ffi.new("xg_iovec[1]"), ffi.new("xg_iovec[1]")
+  here[0].base, here[0].len = buf, size
+  there_[0].base, there_[0].len = ffi.cast("void *", ffi.cast("uintptr_t", addr)), size
+  local one, none = ffi.new("long", 1), ffi.new("long", 0)
+  if tonumber(C.syscall(HOST.vm_readv, ffi.new("long", tid), here, one, there_, one, none)) ~= size then
+    error(EFAULT, 0)
+  end
+  local fd = tonumber(C.syscall(SYS_OPENAT2, ffi.new("long", AT_FDCWD), "", buf, ffi.new("long", size)))
+  local e = fd < 0 and errno() or 0
+  if fd >= 0 or e ~= ENOENT then
+    close(fd >= 0 and fd or nil)
+    error(fd >= 0 and EINVAL or e, 0)
+  end
+  local how = ffi.cast("xg_how *", buf)
+  return tonumber(how.flags), tonumber(how.mode), tonumber(how.resolve)
+end
 
 local mem_buf = ffi.new("char[?]", 4096)
 local mem_here, mem_there = ffi.new("xg_iovec[1]"), ffi.new("xg_iovec[1]")
@@ -1556,6 +1687,15 @@ function Guard:decode(req, who)
       else
         c.flags, c.mode = uint(2), uint(3)
       end
+    elseif name == "openat2" then
+      c.flags, c.mode, c.resolve = self:open_how(tid, req.args[2], tonumber(req.args[3]))
+      c.path = path(1)
+      if c.path == "" then
+        error(ENOENT, 0)
+      end
+      -- under BENEATH and IN_ROOT the descriptor is the root, also for an absolute path
+      local rooted = bit.band(c.resolve, RESOLVE_BENEATH + RESOLVE_IN_ROOT) ~= 0
+      c.base = base(int(0), rooted and "." or c.path)
     elseif name == "unlink" or name == "rmdir" then
       c.path = path(0)
       c.base = base(nil, c.path)
@@ -1593,7 +1733,7 @@ function Guard:decode(req, who)
     end
   end)
   c.op = name == "creat" and "open"
-    or name == "openat" and "open"
+    or (name == "openat" or name == "openat2") and "open"
     or name == "mkdirat" and "mkdir"
     or name == "mknodat" and "mknod"
     or name == "symlinkat" and "symlink"

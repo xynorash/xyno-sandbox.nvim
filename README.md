@@ -299,7 +299,7 @@ Why not the other mechanisms: Landlock rules name directories, not file names; f
 What it costs and changes, measured (Linux 7.3, x86_64):
 
 - creating or renaming a file takes about 80 to 115 µs instead of 7; reading and writing are untouched (for the cost of an open see "A file replaced on the host"). A clean `cargo build` of a small project took 5.0 to 5.2 s with it and 4.9 to 5.0 s without; a launch takes about 10 ms longer.
-- `openat2` and `io_uring_setup` answer `ENOSYS` (a filter cannot read their arguments), so programs fall back to `openat`; the x32 ABI is refused. 32-bit programs are supervised too.
+- `openat2` is performed by the supervisor too, with its `RESOLVE_*` limits (a filter cannot read its flags, and not every program falls back to `openat`: GNU tar of Ubuntu 26.04 could not extract a directory); `RESOLVE_CACHED` answers `EAGAIN`. The kernel hands no `O_PATH` descriptor from a supervisor to a program: an `O_PATH` `openat2` of a directory gets it opened for reading, of anything else `ENOSYS`. `io_uring_setup` answers `ENOSYS`, so programs fall back to plain calls; the x32 ABI is refused. 32-bit programs are supervised too.
 - a signal that arrives in the moment before the supervisor takes a call can make it return `EINTR` if the handler was installed **without** `SA_RESTART` (with a signal every 200 µs: about 2 % of `mkdir`s; with `SA_RESTART`: none in 60000). The kernel has no option to defer that.
 - it needs Linux 5.9 or newer on x86_64 or aarch64 (aarch64 is not tested).
 

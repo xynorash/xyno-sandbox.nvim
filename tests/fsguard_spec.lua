@@ -73,9 +73,12 @@ describe("the guard of the project's names", function()
           differ[#differ + 1] = line .. "  |  supervisor: " .. reports[mode][i]
         end
       end
-      -- its arguments are in memory a filter cannot read; programs fall back to openat
-      H.eq(1, #differ, mode .. ": " .. table.concat(differ, "\n"))
-      H.match(differ[1], "supervisor: openat2: ENOSYS", true)
+      -- the kernel does not let a supervisor hand an O_PATH descriptor over: a directory is given opened
+      -- for reading, an O_PATH openat2 of anything else answers ENOSYS. Nothing else may differ
+      H.eq(3, #differ, mode .. ": " .. table.concat(differ, "\n"))
+      for _, line in ipairs(differ) do
+        H.ok(line:match("supervisor: openat2 [%w _]*O_PATH[%w _]*: errno ENOSYS$"), line)
+      end
     end
   end)
 
@@ -94,7 +97,7 @@ describe("the guard of the project's names", function()
       "symlink to .envrc: made", -- the link is not the file: writing through it is refused
     }, made, r.stdout)
     H.match(r.stdout, "io_uring: errno ENOSYS", true)
-    H.match(r.stdout, "openat2: errno ENOSYS", true)
+    H.match(r.stdout, "openat2: errno EACCES", true)
     H.no_match(r.stdout, "RACE WON", true)
     local calls, left = r.stdout:match("race: (%d+) calls, (%d+) %.git")
     H.eq("0", left, r.stdout)

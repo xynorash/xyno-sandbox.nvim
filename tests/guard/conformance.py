@@ -8,6 +8,7 @@ import errno
 import os
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -178,6 +179,116 @@ def openat2():
 
 
 show("openat2", openat2)
+
+
+def openat2_at(path, flags=os.O_RDONLY, mode=0, resolve=0, dirfd=-100, size=None, extra=b""):
+    buf = struct.pack("QQQ", flags, mode, resolve) + extra
+    fd = libc.syscall(437, ctypes.c_int(dirfd), os.fsencode(path), buf, ctypes.c_size_t(len(buf) if size is None else size))
+    if fd < 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e))
+    return fd
+
+
+def opened(path, flags=os.O_RDONLY, mode=0, resolve=0, **kw):
+    """What the descriptor openat2 gave is: the kind of an O_PATH one, else what it reads or accepts."""
+    fd = openat2_at(path, flags, mode, resolve, **kw)
+    try:
+        st = os.fstat(fd)
+        if flags & os.O_PATH:
+            return "path to kind %o" % stat.S_IFMT(st.st_mode)
+        if stat.S_ISDIR(st.st_mode):
+            return "directory"
+        if flags & os.O_ACCMODE:
+            os.write(fd, b"W")
+            return "written, mode %o" % stat.S_IMODE(st.st_mode)
+        return os.read(fd, 20)
+    finally:
+        os.close(fd)
+
+
+NO_XDEV, NO_MAGICLINKS, NO_SYMLINKS, BENEATH, IN_ROOT = 1, 2, 4, 8, 16
+os.makedirs("o2/sub")
+create("o2/sub/f", data=b"F")
+os.symlink("sub", "o2/ls")
+os.symlink("sub/f", "o2/lf")
+os.symlink("/etc/passwd", "o2/abs")
+os.symlink("../o2/sub/f", "o2/updown")
+os.symlink("/tmp/xyno-o2-never", "o2/absnew")
+o2 = os.open("o2", os.O_PATH | os.O_DIRECTORY)
+a_file = os.open("o2/sub/f", os.O_RDONLY)
+procfd = os.open("/proc", os.O_PATH | os.O_DIRECTORY)
+through_magic = "self/fd/%d/sub/f" % o2
+
+for name, args in [
+    ("relative to cwd", dict(path="o2/sub/f")),
+    ("relative to dirfd", dict(path="sub/f", dirfd=o2)),
+    ("absolute ignores dirfd", dict(path=root + "/o2/sub/f", dirfd=999)),
+    ("bad dirfd", dict(path="sub/f", dirfd=999)),
+    ("file as dirfd", dict(path="sub/f", dirfd=a_file)),
+    ("empty path", dict(path="")),
+    ("missing", dict(path="o2/nothing")),
+    ("directory", dict(path="o2/sub")),
+    ("O_DIRECTORY on a file", dict(path="o2/sub/f", flags=os.O_RDONLY | os.O_DIRECTORY)),
+    ("trailing slash on a file", dict(path="o2/sub/f/")),
+    ("O_PATH", dict(path="o2/sub/f", flags=os.O_PATH)),
+    ("O_PATH directory", dict(path="o2/sub", flags=os.O_PATH)),
+    ("O_PATH directory through a link", dict(path="o2/ls", flags=os.O_PATH | os.O_DIRECTORY, resolve=NO_MAGICLINKS)),
+    ("O_PATH on a link", dict(path="o2/lf", flags=os.O_PATH | os.O_NOFOLLOW)),
+    ("nofollow on a link", dict(path="o2/lf", flags=os.O_RDONLY | os.O_NOFOLLOW)),
+    ("through links", dict(path="o2/ls/f")),
+    ("beneath", dict(path="sub/f", dirfd=o2, resolve=BENEATH)),
+    ("beneath dotdot inside", dict(path="sub/../sub/f", dirfd=o2, resolve=BENEATH)),
+    ("beneath the directory itself", dict(path="sub/..", dirfd=o2, resolve=BENEATH)),
+    ("beneath dotdot out", dict(path="../o2/sub/f", dirfd=o2, resolve=BENEATH)),
+    ("beneath dotdot last", dict(path="..", dirfd=o2, resolve=BENEATH)),
+    ("beneath absolute", dict(path=root + "/o2/sub/f", dirfd=o2, resolve=BENEATH)),
+    ("beneath absolute link", dict(path="abs", dirfd=o2, resolve=BENEATH)),
+    ("beneath link that leaves", dict(path="updown", dirfd=o2, resolve=BENEATH)),
+    ("beneath link that stays", dict(path="ls/f", dirfd=o2, resolve=BENEATH)),
+    ("in root absolute", dict(path="/sub/f", dirfd=o2, resolve=IN_ROOT)),
+    ("in root dotdot", dict(path="../../sub/f", dirfd=o2, resolve=IN_ROOT)),
+    ("in root absolute link", dict(path="abs", dirfd=o2, resolve=IN_ROOT)),
+    ("in root slash", dict(path="/", dirfd=o2, resolve=IN_ROOT)),
+    ("no symlinks plain", dict(path="o2/sub/f", resolve=NO_SYMLINKS)),
+    ("no symlinks in the way", dict(path="o2/ls/f", resolve=NO_SYMLINKS)),
+    ("no symlinks last", dict(path="o2/lf", resolve=NO_SYMLINKS)),
+    ("no symlinks O_PATH of the link", dict(path="o2/lf", flags=os.O_PATH | os.O_NOFOLLOW, resolve=NO_SYMLINKS)),
+    ("magic link", dict(path="/proc/self/fd/%d" % o2)),
+    ("no magic links", dict(path="/proc/self/fd/%d" % o2, resolve=NO_MAGICLINKS)),
+    ("no magic links, ordinary link", dict(path="o2/lf", resolve=NO_MAGICLINKS)),
+    ("beneath magic link", dict(path=through_magic, dirfd=procfd, resolve=BENEATH)),
+    ("beneath /proc/self", dict(path="self/comm", dirfd=procfd, resolve=BENEATH)),
+    ("no xdev", dict(path="o2/sub/f", resolve=NO_XDEV)),
+    ("no xdev into /proc", dict(path="/proc/version", resolve=NO_XDEV)),
+    ("create beneath", dict(path="sub/new", flags=os.O_CREAT | os.O_WRONLY, mode=0o666, dirfd=o2, resolve=BENEATH)),
+    ("create beneath outside", dict(path="../o2-out", flags=os.O_CREAT | os.O_WRONLY, mode=0o600, dirfd=o2, resolve=BENEATH)),
+    ("create beneath absolute link", dict(path="absnew", flags=os.O_CREAT | os.O_WRONLY, mode=0o600, dirfd=o2, resolve=BENEATH)),
+    ("create excl existing", dict(path="o2/sub/f", flags=os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode=0o600)),
+    ("create through link, no symlinks", dict(path="o2/lf", flags=os.O_CREAT | os.O_WRONLY, mode=0o600, resolve=NO_SYMLINKS)),
+    ("tmpfile", dict(path="o2/sub", flags=os.O_TMPFILE | os.O_WRONLY, mode=0o600)),
+    ("unknown flag", dict(path="o2/sub/f", flags=1 << 40)),
+    ("mode without O_CREAT", dict(path="o2/sub/f", mode=0o600)),
+    ("mode too large", dict(path="o2/x", flags=os.O_CREAT | os.O_WRONLY, mode=0o20000)),
+    ("unknown resolve", dict(path="o2/sub/f", resolve=0x100)),
+    ("beneath and in root", dict(path="sub/f", dirfd=o2, resolve=BENEATH | IN_ROOT)),
+    ("O_PATH with write", dict(path="o2/sub/f", flags=os.O_PATH | os.O_WRONLY)),
+    ("how too small", dict(path="o2/sub/f", size=16)),
+    ("how longer, zeros", dict(path="o2/sub/f", extra=bytes(8))),
+    ("how longer, not zeros", dict(path="o2/sub/f", extra=b"\1" * 8)),
+]:
+    show("openat2 " + name, lambda: opened(**args))
+
+
+def made_below_an_openat2_directory():  # how GNU tar extracts where it has openat2
+    d = openat2_at("sub", os.O_PATH | os.O_DIRECTORY, resolve=BENEATH, dirfd=o2)
+    os.mkdir("made", 0o700, dir_fd=d)
+    create("made/x", data=b"x", dir_fd=d)
+    os.close(d)
+    return read("o2/sub/made/x")
+
+
+show("openat2 then mkdirat", made_below_an_openat2_directory)
 show("shell redirections", lambda: subprocess.run("echo a > r; echo b >> r; cat r; (echo err >&2) 2>/dev/stdout; cat <(echo sub)", shell=True, executable="/bin/bash", capture_output=True).stdout)
 show("many threads", lambda: (
     [t.join() for t in [(lambda n: (lambda th: (th.start(), th)[1])(threading.Thread(target=lambda: [create("thr-%d-%d" % (n, i), data=b"z") for i in range(40)])))(n) for n in range(12)]],

@@ -3,9 +3,11 @@
 argv: WORK SECRET... . Reads every SECRET in a tight loop, by several ways, until WORK/stop exists.
 "ready" is written after the first round. Anything read that holds TOPSECRET is a leak."""
 
+import ctypes
 import json
 import mmap
 import os
+import struct
 import sys
 
 work, paths = sys.argv[1], sys.argv[2:]
@@ -86,7 +88,19 @@ def with_create(path):
         os.close(fd)
 
 
-ways = [("open", plain), ("openat", through_dir), ("O_PATH", reopened), ("mmap", mapped), ("O_CREAT", with_create)]
+def second(path):
+    """openat2, whose flags are in memory: a filter cannot see them."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.syscall(437, -100, os.fsencode(path), struct.pack("QQQ", os.O_RDONLY, 0, 0), ctypes.c_size_t(24))
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), path)
+    try:
+        return whole(fd)
+    finally:
+        os.close(fd)
+
+
+ways = [("openat2", second), ("open", plain), ("openat", through_dir), ("O_PATH", reopened), ("mmap", mapped), ("O_CREAT", with_create)]
 while not os.path.exists(os.path.join(work, "stop")):
     for path in paths:
         for how, fn in ways:
