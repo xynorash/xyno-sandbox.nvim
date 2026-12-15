@@ -222,10 +222,42 @@ function M.lines(plan, ctx)
       )
     end
   end
+  local guard = plan.supervisor
+  if guard and guard.names then
+    add("")
+    add("New names that act outside the sandbox (.git, .envrc, .cargo ...) cannot be created anywhere in the project")
+    add("  during the run: every system call that names a file is performed by a supervisor outside (seccomp).")
+  end
+  if guard and guard.reads then
+    add("")
+    add("Every open is checked by the same supervisor: a hidden or locked file that a program outside replaces during")
+    add("  the run stays hidden or locked, and so does a new file with a secret name.")
+  end
+  op_section("Name guard", "names")
   op_section("Other mounts", "ephemeral")
   op_section("Agent state (~/.claude)", "claude")
+  local own = plan.claude and plan.claude.config
+  if own and #own.items > 0 then
+    add("")
+    add("Your hooks, MCP servers and plugins (they run inside the sandbox only once approved; e approves)")
+    for _, it in ipairs(own.items) do
+      add(("  %-9s %s"):format(it.approved and "approved" or "not run", it.label))
+    end
+  end
   op_section("Agent config copy", "claude_json")
   op_section("Agent transcripts", "projects")
+  if plan.bridge then
+    add("")
+    add(
+      "IDE bridge: the agent talks to this editor. Forwarded: 127.0.0.1:"
+        .. plan.bridge.port
+        .. " of this machine, no other port."
+    )
+    if not plan.net then
+      add("  (the network is open: every local port is reachable anyway)")
+    end
+  end
+  op_section("IDE lock file", "ide")
   op_section("Network socket directory", "net")
   section("Stripped environment variables (names only, values are never shown)", plan.env_strip, function(n)
     return n
@@ -342,10 +374,16 @@ end
 --- @param plan table the plan being shown
 --- @param project string
 --- @param done fun(exception?: table)  called with the exception to add for this launch (scope "once"), or nil
-function M.pick_exception(plan, project, done)
+function M.pick_exception(plan, project, done, remember)
   local ex = require("xyno_sandbox.exceptions")
   local home = plan.home or vim.uv.os_homedir()
   local cands = {}
+  for _, it in ipairs(plan.claude and plan.claude.config and plan.claude.config.items or {}) do
+    if not it.approved then
+      cands[#cands + 1] =
+        { label = "run in the sandbox: " .. it.label, kind = it.kind, value = it.id, shown = it.label }
+    end
+  end
   for _, h in ipairs(plan.hidden or {}) do
     cands[#cands + 1] = { label = "show hidden path " .. short(h.path, home), kind = "unhide", value = h.path }
   end
@@ -369,24 +407,28 @@ function M.pick_exception(plan, project, done)
       if not value or value == "" then
         return done(nil)
       end
-      local what = ("%s %s"):format(
-        c.kind,
-        (c.kind == "writable" or c.kind == "unhide") and short(value, home) or value
-      )
+      local what = c.shown
+        or ("%s %s"):format(c.kind, (c.kind == "writable" or c.kind == "unhide") and short(value, home) or value)
       local choices = { "Approve for this launch only", "Approve for this project (remembered, revocable)", "Refuse" }
       select(
         choices,
         { prompt = "Exception: " .. what .. " (project " .. short(project, home) .. ")" },
         function(_, idx)
           if idx == 1 or idx == 2 then
-            local e, why =
-              ex.decide(project, "approved", { kind = c.kind, value = value }, idx == 2 and "project" or "once")
+            local e, why = ex.decide(
+              project,
+              "approved",
+              { kind = c.kind, value = value },
+              idx == 2 and "project" or "once",
+              remember
+            )
             if not e and why then
               vim.notify("xyno-sandbox: refused: " .. why, vim.log.levels.WARN)
             end
-            return done(e and idx == 1 and e or nil)
+            -- remembered under another project's name: still applied to this launch
+            return done(e and (idx == 1 or remember ~= nil) and e or nil)
           end
-          ex.decide(project, "refused", { kind = c.kind, value = value })
+          ex.decide(project, "refused", { kind = c.kind, value = value }, nil, remember)
           return done(nil)
         end
       )
@@ -405,6 +447,7 @@ end
 --- @class xyno_sandbox.ShowOpts
 --- @field build fun(once: table[]): table?
 --- @field project string
+--- @field identity? string  decisions are remembered for this project instead
 --- @field confirm? boolean
 --- @field full? boolean
 --- @field status? fun(): table
@@ -471,7 +514,7 @@ function M.show(opts)
       if vim.api.nvim_win_is_valid(win) then
         vim.api.nvim_set_current_win(win)
       end
-    end)
+    end, opts.identity)
   end)
   vim.api.nvim_create_autocmd("BufWipeout", {
     buffer = buf,

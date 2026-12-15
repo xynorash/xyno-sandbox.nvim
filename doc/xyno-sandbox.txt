@@ -133,12 +133,28 @@ policy                  table, default {}
       secret_files more file name globs to hide in the project
       secret_allow file names or project-relative paths never hidden
       symlinks     "warn" (list links out of the project) | "refuse"
+      guard_new    true (default): no new .git, .envrc, .cargo ... anywhere in
+                   the project during the run (every naming system call is
+                   performed by a supervisor outside, seccomp; Linux 5.9+,
+                   x86_64 or aarch64). README "New names during the run"
+      guard_reads  true (default): the same supervisor checks every open, so
+                   that a hidden or locked file which a program outside replaces
+                   (atomic save) stays hidden or locked, as does a new file
+                   with a secret name; false: the mounts only. README "A file
+                   replaced on the host during the run"
       content_scan true (default): scan project files for known token formats
                    (cloud/forge tokens, private keys) and hide files that have one
       tree_secrets true (default): hide secret names (.ssh, .npmrc, credentials,
                    secrets/ ...) inside the trees shown whole from $HOME
       claude_share names below ~/.claude shown read-only in the sandbox (default
                    none; the login and this project's transcripts are always there)
+
+  claude_config false (default); true: the agent gets your ~/.claude settings
+      (a copy without credentials), CLAUDE.md, commands, agents, skills,
+      output-styles, rules and plugins, read-only with secrets hidden. Hooks,
+      MCP servers and plugins that run something start only once approved in
+      the preview (logged). Folder trust is kept per project for sandbox runs.
+      README "Your Claude configuration"
 
 `sandbox` and `allow_unsandboxed` may also be functions returning the boolean.
 
@@ -200,6 +216,25 @@ require("xyno_sandbox").wrap({cmd}, {project}, {tmp_dir})
     in Neovim's current directory when that is inside {project}, otherwise in
     {project}.
 
+    {opts} (also of confirm()): `env`, `cwd`, `identity` and
+    `bridge = { port, lock }`. `identity` is the project the directory stands
+    for (a session's git worktree of it): that project's remembered approvals
+    apply, approvals decided in the preview of this launch are remembered for
+    it, and preview = "once" counts once for all such directories of it.
+    The agent also gets that project's record in `~/.claude.json` and its
+    memory, read-only.
+    `bridge` lets a sandbox with the filtered network reach exactly that port of
+    your loopback (through a forwarder with a fixed destination) and read
+    that lock file, <config>/ide/<port>.lock. A bridge is a way out of the
+    sandbox: the server behind it must hold the client to |sees()|.
+
+                                                                      *sees()*
+require("xyno_sandbox").sees({plan}, {path})
+    The real path and "rw" or "ro" when the sandbox of {plan} can read {path}
+    itself, else nil. read_visible({plan}, {path}) returns its bytes without
+    following any link; write_visible({plan}, {path}, {data}) writes only
+    where the sandbox could.
+
                                                                       *plan()*
 require("xyno_sandbox").plan({cmd}, {project}, {tmp_dir}, {opts})
     The structured plan the preview shows and |wrap()| runs. Pure builder:
@@ -245,8 +280,15 @@ this project's transcripts and the policy.claude_share names; other projects'
 transcripts, history, sessions and settings are not there. /home (other users,
 the account's real home when it is not $HOME) is hidden. Git configs are shown
 as sanitized copies (URL tokens, credential helpers and auth headers removed).
-bwrap, the agent and the network relay end with Neovim (--die-with-parent; the
-relay also exits on SIGTERM, on parent loss and when the proxy socket is gone).
+bwrap, the agent and the network relay end with Neovim and with the process
+that runs the command, also when either dies while the sandbox is starting:
+--die-with-parent alone misses that, so a lifeline process outside the sandbox
+kills everything below it (lifeline.lua; a command whose starter has already
+exited starts nothing). Nothing of the agent starts before the kernel can end
+the sandbox even with both lifeline processes killed, and the code run outside
+the sandbox is the code loaded with the plugin, never a later version from
+disk. The relay also exits on SIGTERM, on parent loss and
+when the proxy socket is gone.
 Environment variables that look like secrets are removed: bwrap itself starts
 with `env -i` and only the allowed variables (the bwrap found by the readiness
 check is named by its absolute path), so /proc/1/environ has none of
@@ -303,14 +345,17 @@ hostname allowlist.
     launch (any wrap()) removes them.
     Symlinks out of the project are listed, not blocked (unless
     policy.symlinks = "refuse").
+  - a hidden file that something outside the sandbox replaces during a run
+    (atomic save) is readable inside from then on.
   - with network = "open", loopback services and abstract sockets are reachable.
   - cargo's `registry/src` and `git` are writable.
   - a nested `.git` deeper than 8 levels (policy.scan_depth) is not locked.
     What is ABSENT in a subdirectory: the shallowest ones (at most 360 mounts)
     get .cargo/.claude/.vscode/.git (directories) and
     .envrc/.mcp.json/.nvim.lua/.mise.toml/.exrc (files) masked, so they cannot
-    be created. Anywhere else the agent can create them during the run; when
-    the run ends every NEW protected name in the tree is copied into the
+    be created. Anywhere else the supervisor of policy.guard_new refuses them
+    during the run. With guard_new = false the agent can create them; then, as
+    a second line, when the run ends every NEW protected name in the tree is copied into the
     quarantine (stdpath("state")/xyno-sandbox/quarantine), removed from the
     project and the project is marked: the next launch is refused until
     |:XynoSandboxReview| `clear`. Nothing is swept after kill -9 of Neovim.

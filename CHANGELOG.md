@@ -2,6 +2,63 @@
 
 ## Unreleased
 
+### Two more ways round a lock closed
+
+- `link()` of a locked file (`.envrc`, `.mcp.json`, `.git/config` in `git_write` mode, anything below a locked directory) whose mount the host has since replaced is refused with `EROFS`: the new name was not locked, and a write through it changed the host's file.
+- A directory the supervisor cannot list (mode `0300`) is no longer renamed unchecked: `rename` gets `EACCES`, because a secret the host made inside it could move out of its rules.
+
+### A session's worktree stands for its project
+
+- `opts.identity` of `plan()`, `wrap()` and `confirm()`: a launch in another directory of a project (a git worktree made for one agent) gets the project's remembered approvals, remembers the preview's approvals for the project, and with `preview = "once"` is shown once per project instead of once per worktree. The private copy of `~/.claude.json` keeps the project's record too (without it claude asked its folder-trust question in every new worktree), and the project's agent memory is shown read-only (not its transcripts). With `claude_config` the worktree also gets the project's per-project MCP servers (approved for the project), and a folder-trust answer given there is kept for the project, not for the worktree that is deleted later.
+
+### Your Claude configuration in the sandbox (`claude_config`, off by default)
+
+- Settings (a sanitized copy), `CLAUDE.md`, commands, agents, skills, output styles, rules and plugins read-only, secrets hidden inside them. Hooks, status line commands, MCP servers and plugins that run something start only once approved in the policy preview, by exact definition, logged (`lua/xyno_sandbox/agent_config.lua`; exception kinds `hook`, `mcp`, `plugin`).
+- The folder-trust answer of a sandbox run is kept per project for the next one (never written to the real `~/.claude.json`).
+
+### A deep `$TMPDIR` no longer stops the agent
+
+- With a long temporary directory the proxy's unix socket path exceeded 100 bytes and every launch with a filtered network was refused ("socket path too long"). The socket directory then goes to a private, unguessable directory in `/tmp`.
+
+### Security: a file replaced on the host stays hidden; two ways out of the supervisor closed
+
+- `openat2` is performed by the supervisor (it answered `ENOSYS`): GNU tar of Ubuntu 26.04 does not fall back and could not extract a directory in a guarded project. Found by the CI run of the conformance spec, which now compares some 60 `openat2` cases with the kernel's own answers. One thing cannot be done: the kernel hands no `O_PATH` descriptor from a supervisor to a program (`SECCOMP_IOCTL_NOTIF_ADDFD` answers `EBADF`), so an `O_PATH` `openat2` of a directory gets it opened for reading and of anything else answers `ENOSYS`.
+- While a program outside had a secret's file away (removed, about to be written again), the agent could make a file of its own at that path; the host then wrote the secret into it and the agent read it (a file the agent made stays its own). Nothing of the agent's can be made where a secret was hidden at the launch or seen during the run (`rules.held`). Found by the CI run of the replaced-secret specs; spec in `tests/replaced_spec.lua`.
+- A hidden or locked file that a program outside renamed a new file over (an atomic save) lost its mount and was readable (or writable) in the running sandbox. The supervisor now performs every open (but `O_PATH`), `unlink`, `rmdir` and `truncate`, judges the object it reached by its path (`lua/xyno_sandbox/rules.lua`) and opens that same object. New files with secret names are hidden too; what the agent created stays its own. `policy.guard_reads` (default true). Specs: `tests/replaced_spec.lua` with `tests/guard/reader.py` and `tricks.py`; the control run with `guard_reads = false` sees the leak.
+- The supervisor opened `/proc/1/mem` read-write for `open(..., O_CREAT)`: bwrap's pid 1 has no filter, so this was a way out of the name guard. Nothing traced is opened for a process without the filter any more, and `ptrace`, `process_vm_readv/writev` and `pidfd_open` of pid 1 are refused (with Yama's `ptrace_scope` 0 the agent could otherwise attach to it directly).
+- The network relay had no filter and could be traced by the agent (its parent): it is now not dumpable.
+
+### A new `.git` (or `.envrc`, `.cargo`, ...) cannot be made during the run
+
+- `lua/xyno_sandbox/fsguard.lua`, `policy.guard_new` (default true): a seccomp filter hands every naming system call to a supervisor outside, which performs it itself, in the sandbox's mount namespace, from a private copy of the arguments, and refuses the protected names inside the project. Nothing is ever "continued", so rewriting the path mid-call changes nothing (specced with a second thread doing exactly that). The former expected failure ("a .git the agent creates itself in a NEW deep directory") is a passing spec.
+- Entering the mount namespace is required, not cosmetic: a `rename` performed from outside it does not see the sandbox's mount points, and moved the memory mask and git write mode's mounts away (found by the existing specs).
+- README, "New names during the run": how it is checked, what it costs, and the one difference from the kernel found (`EINTR` for a handler without `SA_RESTART`).
+- The specs of the end-of-run check run with `guard_new = false`: with it on, the names they plant are refused during the run.
+
+### A job stopped during start-up ends by its signal
+
+- The job is now a small perl process (`init.FRONT_PERL`) with the lifeline below it. It closes the case the lifeline could not: Neovim acting on HUP, INT, QUIT or TERM before the first line of any script, which ended the job with status 1 (described below). perl has default actions until it blocks the four signals, reads them only inside `sigsuspend`, passes a stop on as TERM, waits for the sandbox to be gone and ends by the signal it got. Run with `-t -X`, so `PERL5LIB`, `PERL5OPT` and `PERLLIB` load nothing outside the sandbox (specced); the agent still gets them.
+- A shell was tried first and rejected on measurements: bash ignores SIGQUIT until a `trap` names it (25 of 300 early QUITs were lost) and a TERM sent to its not yet exec'd background child is swallowed.
+- Measured: 1500 of each signal at random moments of the first 12 ms, every job ended by it and no child ran on. The lifeline specs now accept no status-1 ending.
+- Without perl in `/usr/bin`, `/bin` or `/run/current-system/sw/bin` the lifeline is the job, as before.
+
+### Editor integrations: a bridge of one port, and the sandbox's read view
+
+- `opts.bridge = { port, lock }` of `plan()`, `wrap()` and `confirm()`: a sandbox with the filtered network reaches that one port of the host's loopback (a forwarder with a fixed destination, next to the proxy's socket) and reads that one lock file; other editors' lock files are masked. The preview names both. Anything that is not `<config>/ide/<port>.lock` or a port from 1024 to 65535 (not the relay's) is refused.
+- `sees()`, `read_visible()`, `write_visible()`: what an IDE server may show or save for a sandboxed client, computed from the mounts of the command line. Reads and writes use `openat2` with `RESOLVE_NO_SYMLINKS`, so a link put there after the check is not followed. `/proc`, `/sys` and `/dev` are always refused.
+- `confirm()` takes `env`, `cwd` and `bridge`, so the plan shown is the plan that runs; a launch with a bridge is shown once of its own (`preview = "once"`).
+
+### The sandbox that outlived its launcher: root cause and lifeline
+
+- **Root cause** (bubblewrap 0.11.1 source, then reproduced): `--die-with-parent` is armed late and never checked. The outer bwrap calls `prctl(PR_SET_PDEATHSIG)` only after it has cloned the sandbox; the sandbox's pid 1 calls it in `do_init()`, after every mount; neither looks whether its parent is still there. A parent that dies before that is never noticed. Three shapes: both bwraps and the agent stay (the launcher died first); pid 1 and the agent stay (the outer bwrap died first); the clone stays blocked before its setup (the outer bwrap died before it released it). It is not the runner: in a local loop (bwrap alone under `sh`, parent killed 1 to 12 ms after launch) 233 of 600 launches left processes behind. The spec that failed on the hosted runner killed its `sh` parent the moment it existed, because its readiness wait matched the shell's own command line; the plugin-free probe slept 1.5 s before the kill, which is why it always passed. The relay heartbeat stays as a second line.
+- **Fix**: `lifeline.lua` runs between `env -i` and `bwrap`. The job holds one end of a pipe; a child subreaper in a session of its own runs bwrap and kills everything below it when the job ends, the process that started the job dies, the Neovim that built the command dies, or bwrap ends. The job process is a subreaper too and takes over if that one is killed. Open and filtered network alike; the agent cannot see it. A command whose starter has already exited, or whose Neovim is gone, starts nothing (exit 125). Cost: 2 to 5 ms per launch on the machine it was measured on.
+- **Signals during the start-up were dropped** (found by an independent check of the first version): Neovim's own handlers took a HUP, INT, QUIT or TERM sent in the first milliseconds, and the script reset them before Neovim acted, so the job ran on with its agent. The script now runs with `--cmd`, before the rest of the start-up, blocks those signals, gives Neovim the turn of its loop in which it acts on what it took, and ends by that signal. At that point one case kept status 1 (since closed by the perl job front, above): Neovim acting on the signal before the first line of any script (`--cmd` is the earliest there is; about 2 to 4 in 100 early signals with every core busy twice over, none in 4000 on an idle machine); the job ends and nothing was started. Specs: the signal sent to itself before the script (certain), and signals at random early moments.
+- **Both lifeline processes killed early left the sandbox running** (`--die-with-parent` not yet armed): a gate inside the sandbox waits for pid 1 to have armed it and checks that the holder still reads, before the agent starts. Left over, and only changeable in bubblewrap: an outer bwrap killed between arming and releasing its clone leaves that clone blocked (nothing runs in it); it takes both lifeline processes killed in that instant.
+- **An agent working on the plugin's own checkout could run code on the host** at the next launch, in the same Neovim, by rewriting `lifeline.lua`: the script is read once and runs from a sealed memory file, and every module is loaded with the plugin.
+- **The relay never exited on Neovim 0.13**: `os.exit()` inside a libuv callback does not end an `nvim -l` script there, so SIGTERM, parent loss, a removed socket and the heartbeat left it running (8 specs of the previous commit fail on 0.13.0). The callbacks now stop the loop.
+- **Specs**: `tests/lifeline_spec.lua` kills the launching shell, the job, the job's process group, the outer bwrap, the holder and the owning Neovim at random moments of the start-up (`XYNO_LEAK_ITERS`, `XYNO_LEAK_SEED`), and checks exit status, stdio, the terminal, signals and what the agent can see; the sh-parent leak spec of before the backstop is back.
+- **Not explained by this**: the one hosted run in which the cargo build and the connect sweeps stalled past 120 s (the 200 s waits below stay as they are).
+
 ### CI portability: a sandbox that outlived its launcher on the hosted runner
 
 - **Found on GitHub Actions (ubuntu, kernel 7.0.0-azure, bubblewrap 0.11.1)**: after the launcher was killed with `-9`, both bwrap processes (the outer one and the pid-1 one of the namespace) stayed asleep for good, with no signal pending (read from `/proc` before anything was killed; an earlier reading was taken after the spec's own `kill -9` and showed a misleading R state with SIGKILL pending). A plugin-free probe on the same runner (bwrap alone, `--die-with-parent` with six growing flag sets from `--unshare-pid` to the full isolation list, parent shell killed, 3 tries each) died with its parent every time, so bwrap itself works there; the difference is in how the spec launched it, and the exact cause is not found. This is reported as unexplained, not as a runner limit.

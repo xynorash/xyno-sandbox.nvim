@@ -48,6 +48,8 @@ function M.log(entry)
     rec.name = entry.value
   elseif entry.kind == "host" then
     rec.host = entry.value
+  elseif entry.kind == "hook" or entry.kind == "mcp" or entry.kind == "plugin" or entry.kind == "trust" then
+    rec.item = entry.value
   else
     rec.path = entry.value
   end
@@ -110,6 +112,25 @@ function M.save(st)
   end
   local r, rerr = vim.uv.fs_rename(tmp, state_path())
   return r and true or false, rerr
+end
+
+--- What the agent's user was asked about a project (folder trust, project MCP servers) and answered
+--- in an earlier sandbox run: { [field] = value } or nil.
+function M.trust(project)
+  local st = M.load()
+  return type(st.trust) == "table" and vim.deepcopy(st.trust[project]) or nil
+end
+
+--- Remember them; true when something changed.
+function M.set_trust(project, fields)
+  local st = M.load()
+  st.trust = type(st.trust) == "table" and st.trust or {}
+  if vim.deep_equal(st.trust[project], fields) then
+    return false
+  end
+  st.trust[project] = fields
+  M.save(st)
+  return true
 end
 
 --- Remembered approvals of a project: { { id, kind, value, ts }, ... }

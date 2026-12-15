@@ -31,13 +31,23 @@ function M.describe(st)
   return "refused: " .. st.reason .. hint
 end
 
+--- What "shown once" is remembered by: a launch with an IDE bridge allows more than one without,
+--- so it is shown once of its own.
+local function seen_key(project, opts)
+  local key = project
+  if opts and opts.identity and opts.identity ~= project then
+    key = opts.identity .. "\nworktree" -- a session worktree of a project: shown once for all of them
+  end
+  return opts and opts.bridge and (key .. "\nide") or key
+end
+
 --- Should the preview be shown before this launch?
-function M.should_confirm(project)
+function M.should_confirm(project, opts)
   local mode = require("xyno_sandbox").config.preview
   if mode == "never" or not M.has_ui() then
     return false
   end
-  return mode == "always" or not store.seen(project)
+  return mode == "always" or not store.seen(seen_key(project, opts))
 end
 
 --- What the terminal the agent runs in provides (bwrap starts with an empty environment, so the
@@ -54,7 +64,13 @@ end
 --- @param project string
 --- @param tmp_dir string
 --- @param cb fun(ok: boolean, plan: table|string|nil, once: table[]|nil)
-function M.confirm(cmd, project, tmp_dir, cb)
+--- @param opts? { env?: table<string,string>, cwd?: string, bridge?: table, identity?: string }  what the
+---   launch adds (the same as wrap() takes), so that the plan shown is the plan that runs. identity: the
+---   project this directory stands for (a git worktree of it): its approvals apply, decisions made in the
+---   preview are remembered for it, and preview = "once" counts for all such directories of it.
+function M.confirm(cmd, project, tmp_dir, cb, opts)
+  opts = opts or {}
+  local env = vim.tbl_extend("force", opts.env or {}, terminal_env())
   local sandbox = require("xyno_sandbox")
   M.last_cmd = { cmd[1] }
   for _, a in ipairs(cmd) do
@@ -66,19 +82,42 @@ function M.confirm(cmd, project, tmp_dir, cb)
   if st.mode == "refused" then
     return cb(false, st.reason .. (st.hint and (" (" .. st.hint .. ")") or ""))
   end
-  if not M.should_confirm(project) then
-    return cb(true, sandbox.plan(cmd, project, tmp_dir, { env = terminal_env() }), {})
+  local function build(once)
+    return sandbox.plan(
+      cmd,
+      project,
+      tmp_dir,
+      { exceptions = once, env = env, cwd = opts.cwd, bridge = opts.bridge, identity = opts.identity }
+    )
+  end
+  -- a hook, server or plugin that was never offered: show the policy again, so that it can be decided
+  local offered, built
+  if sandbox.config.claude_config and sandbox.config.preview ~= "never" then
+    built = build(nil)
+    local ids = {}
+    for _, it in ipairs(built.claude and built.claude.config and built.claude.config.items or {}) do
+      ids[#ids + 1] = it.kind .. " " .. it.id
+    end
+    if #ids > 0 then
+      table.sort(ids)
+      offered = seen_key(project, opts) .. "\nconfig " .. vim.fn.sha256(table.concat(ids, "\n"))
+    end
+  end
+  if not M.should_confirm(project, opts) and not (offered and M.has_ui() and not store.seen(offered)) then
+    return cb(true, built or build(nil), {})
   end
   require("xyno_sandbox.ui").show({
     project = project,
+    identity = opts.identity,
     confirm = true,
     status = sandbox.status,
-    build = function(once)
-      return sandbox.plan(cmd, project, tmp_dir, { exceptions = once, env = terminal_env() })
-    end,
+    build = build,
     on_done = function(go, plan, once)
       if go then
-        store.mark_seen(project)
+        store.mark_seen(seen_key(project, opts))
+        if offered then
+          store.mark_seen(offered)
+        end
         cb(true, plan, once)
       else
         cb(false, "cancelled")

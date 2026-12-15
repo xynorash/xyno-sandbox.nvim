@@ -338,6 +338,98 @@ local function default_resolve(host, cb)
   end
 end
 
+--- The IDE bridge, host side: listen on a unix socket (the sandbox sees only its read-only
+--- directory) and pipe every connection to 127.0.0.1:`port` of THIS host. The destination is fixed
+--- here: nothing the sandbox sends chooses it. owns(p) tells whether a connection that arrived at
+--- `port` from local port p is (or was) one of these.
+--- @return table? forwarder { sock, port, owns, close }, string? err
+function M.forward(sock, port, opts)
+  opts = opts or {}
+  local max_conns = opts.max_conns or 32
+  if #sock > 100 then
+    return nil, "socket path too long (" .. #sock .. " bytes): " .. sock
+  end
+  local server = uv.new_pipe(false)
+  local ok, err = server:bind(sock)
+  if not ok then
+    safe_close(server)
+    return nil, "cannot bind " .. sock .. ": " .. tostring(err)
+  end
+  uv.fs_chmod(sock, tonumber("600", 8))
+  local active, conns, ports = {}, 0, {}
+  local lok, lerr = server:listen(32, function(e)
+    if e then
+      return
+    end
+    local client = uv.new_pipe(false)
+    if not server:accept(client) then
+      return safe_close(client)
+    end
+    if conns >= max_conns then
+      return safe_close(client)
+    end
+    conns = conns + 1
+    local up = uv.new_tcp()
+    local closed = false
+    local function close_all()
+      if closed then
+        return
+      end
+      closed = true
+      conns = conns - 1
+      active[client] = nil
+      safe_close(up)
+      safe_close(client)
+    end
+    active[client] = close_all
+    local connecting = up:connect("127.0.0.1", port, function(cerr)
+      if cerr or closed then
+        return close_all()
+      end
+      local ended = 0
+      local function one_done()
+        ended = ended + 1
+        if ended == 2 then
+          close_all()
+        end
+      end
+      local function touch() end
+      pump(client, up, touch, one_done, close_all)
+      pump(up, client, touch, one_done, close_all)
+    end)
+    if not connecting then
+      return close_all()
+    end
+    -- connect() has bound the local port already; the server cannot have read anything from it yet
+    -- kept for the forwarder's whole life, also after close(): the server may still be reading what a
+    -- connection sent when the connection is already gone, and that must not count as someone else's
+    local name = up:getsockname()
+    if name and name.port then
+      ports[name.port] = true
+    end
+  end)
+  if not lok then
+    safe_close(server)
+    return nil, "cannot listen on " .. sock .. ": " .. tostring(lerr)
+  end
+  local f = { sock = sock, port = port }
+  function f.owns(p)
+    return ports[p] == true
+  end
+  function f.close()
+    if f.closed then
+      return
+    end
+    f.closed = true
+    safe_close(server)
+    for _, close in ipairs(vim.tbl_values(active)) do
+      close()
+    end
+    uv.fs_unlink(sock)
+  end
+  return f
+end
+
 --- Start the filtering proxy on a unix socket.
 --- @param opts { sock: string, hosts: (string|table)[], resolve?: fun(host: string, cb: fun(addrs?: string[], err?: string)),
 ---   allow_private?: boolean, on_decision?: fun(d: table), max_conns?: integer }

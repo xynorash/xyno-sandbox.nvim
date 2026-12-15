@@ -453,6 +453,9 @@ describe(
 
     it("a planted name makes wrap() refuse the project until the mark is cleared", function()
       H.need_sandbox()
+      -- this is the END-OF-RUN check: with the supervisor on, the plant is refused during the run already
+      -- (fsguard_spec.lua), and there would be nothing for the check to find
+      sb.config.policy = { guard_new = false }
       local project = tree()
       for i = 1, 60 do
         vim.fn.mkdir(project .. ("/a%02d"):format(i), "p")

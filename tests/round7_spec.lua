@@ -238,6 +238,9 @@ describe("the walk bounds are reported, not silent", function()
 
   it("a planted name under target/ through the real sweep: moved to the quarantine, project marked", function()
     H.need_sandbox()
+    -- this is the END-OF-RUN check: with the supervisor on, the plant is refused during the run already
+    -- (fsguard_spec.lua), and there would be nothing for the check to find
+    sb.config.policy = { guard_new = false }
     local project = H.tmpdir()
     write(project .. "/src/x.rs")
     inside(
@@ -377,6 +380,9 @@ describe("package-manager and editor config names that run a program are covered
     "real run: a name created in a deep subdirectory is quarantined (npmrc, yarnrc.yml, .githooks, .dir-locals.el)",
     function()
       H.need_sandbox()
+      -- this is the END-OF-RUN check: with the supervisor on, the plant is refused during the run already
+      -- (fsguard_spec.lua), and there would be nothing for the check to find
+      sb.config.policy = { guard_new = false }
       local project = H.tmpdir()
       write(project .. "/a/b/c/d/e/f/x.txt")
       local old = plan.SUBDIR_MASK_MAX

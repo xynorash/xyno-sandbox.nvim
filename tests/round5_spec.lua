@@ -426,6 +426,9 @@ describe("files that act outside the sandbox, in subdirectories of the project",
     function()
       H.need_sandbox()
       sb.config.home, sb.config.network = "allowlist", "open"
+      -- this is the END-OF-RUN check: with the supervisor on, the plant is refused during the run already
+      -- (fsguard_spec.lua), and there would be nothing for the check to find
+      sb.config.policy = { guard_new = false }
       local home = uv.os_homedir()
       local project = home .. "/planted-r5"
       write(project .. "/Cargo.toml", "[package]\n")
