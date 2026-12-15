@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Two more ways round a lock closed
+
+- `link()` of a locked file (`.envrc`, `.mcp.json`, `.git/config` in `git_write` mode, anything below a locked directory) whose mount the host has since replaced is refused with `EROFS`: the new name was not locked, and a write through it changed the host's file.
+- A directory the supervisor cannot list (mode `0300`) is no longer renamed unchecked: `rename` gets `EACCES`, because a secret the host made inside it could move out of its rules.
+
 ### A session's worktree stands for its project
 
 - `opts.identity` of `plan()`, `wrap()` and `confirm()`: a launch in another directory of a project (a git worktree made for one agent) gets the project's remembered approvals, remembers the preview's approvals for the project, and with `preview = "once"` is shown once per project instead of once per worktree. The private copy of `~/.claude.json` keeps the project's record too (without it claude asked its folder-trust question in every new worktree), and the project's agent memory is shown read-only (not its transcripts). With `claude_config` the worktree also gets the project's per-project MCP servers (approved for the project), and a folder-trust answer given there is kept for the project, not for the worktree that is deleted later.

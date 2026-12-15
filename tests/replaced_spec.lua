@@ -330,9 +330,13 @@ echo new > fresh.pem && cat fresh.pem # a secret's name nobody held is still the
     write(project .. "/.envrc", "export A=1\n")
     write(project .. "/keep/ro.txt", "kept\n")
     write(project .. "/sub/x", "")
+    write(project .. "/sub2/inner/x", "")
     sb.config.policy = { readonly = { "keep/ro.txt" } }
     local replaced = { ".env", "conf/.env.local", "certs/server.pem", ".envrc", "keep/ro.txt" }
     local report = session("tricks.py", project, {}, function()
+      -- what the host makes during the run, in directories the supervisor will not be able to list
+      write(project .. "/sub/.env", "TOPSECRET made during the run\n")
+      write(project .. "/sub2/inner/.env", "TOPSECRET made during the run\n")
       for _, p in ipairs(replaced) do
         atomic(project .. "/" .. p, "TOPSECRET after " .. p .. "\n")
       end
@@ -358,6 +362,11 @@ echo new > fresh.pem && cat fresh.pem # a secret's name nobody held is still the
       local got = report[kind .. " rename away"]
       H.ok(got == "EROFS" or got == "EBUSY", kind .. " rename away: " .. tostring(got))
     end
+    for _, what in ipairs({ "rename an unlistable directory", "rename above an unlistable directory" }) do
+      H.ok(report[what] == "EACCES", what .. ": " .. tostring(report[what]))
+    end
+    H.eq("EROFS", report["locked hard link"], "a hard link would write through the lock")
+    H.eq("EROFS", report["locked rule hard link"], "a hard link would write through the lock")
     H.eq("TOPSECRET after .envrc\n", report["locked read"], "a locked file that was saved is read as it is")
     for _, p in ipairs(replaced) do
       H.eq("TOPSECRET after " .. p .. "\n", read(project .. "/" .. p), p .. " on the host")

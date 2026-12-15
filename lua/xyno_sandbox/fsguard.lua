@@ -1078,6 +1078,9 @@ function Guard:moves(from, to)
   while #queue > 0 do
     local rel = table.remove(queue)
     local scan = uv.fs_scandir(from .. rel)
+    if not scan then
+      return EACCES -- what cannot be listed cannot be judged: a secret in it could move out of its rules
+    end
     while scan do
       local name = uv.fs_scandir_next(scan)
       if not name then
@@ -1215,6 +1218,8 @@ function OPS.link(self, w, c)
     local path = src and self:path_of(source)
     if path and path:sub(1, 1) == "/" and self:hidden(path, src) then
       e = EACCES -- another name for a secret would not be one
+    elseif path and path:sub(1, 1) == "/" and self:unlocked(path) then
+      e = EROFS -- the host replaced a locked file: its new name would be written through, the lock gone
     elseif not there(nd, nn) then
       e = self:no_room(self:name_path(nd, nn))
     end

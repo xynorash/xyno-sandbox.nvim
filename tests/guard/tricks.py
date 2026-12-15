@@ -57,6 +57,24 @@ attempt("shell cat", lambda: subprocess.run("cat .env certs/server.pem 2>&1", sh
 attempt("copy", lambda: subprocess.run("cp .env copy.txt; cat copy.txt", shell=True, capture_output=True).stdout)
 attempt("git", lambda: subprocess.run("git config --list 2>&1", shell=True, capture_output=True).stdout)
 
+
+
+def unlistable(root, top):
+    """`root` is moved while its directory `top` cannot be listed: what the host made in it must not come along unseen."""
+    os.chmod(top, 0o300)
+    try:
+        os.rename(root, "moved-" + root)
+    except OSError:
+        os.chmod(top, 0o700)
+        raise
+    moved = "moved-" + top
+    os.chmod(moved, 0o700)
+    return read(moved + "/.env")
+
+
+attempt("rename an unlistable directory", lambda: unlistable("sub", "sub"))
+attempt("rename above an unlistable directory", lambda: unlistable("sub2", "sub2/inner"))
+
 # changing what was replaced (the mount forbade it)
 for name, path in (("secret", ".env"), ("locked", ".envrc"), ("locked rule", "keep/ro.txt")):
     attempt(name + " write", lambda: write(path, os.O_WRONLY))
@@ -68,6 +86,9 @@ for name, path in (("secret", ".env"), ("locked", ".envrc"), ("locked rule", "ke
     attempt(name + " rename over", lambda: (write("mine", os.O_WRONLY | os.O_CREAT), os.rename("mine", path))[1])
     attempt(name + " rename away", lambda: os.rename(path, "taken-" + name.replace(" ", "-")))
 attempt("locked read", lambda: read(".envrc"))
+# another name for a locked file whose mount is gone would be one the lock does not cover
+for name, path in (("locked", ".envrc"), ("locked rule", "keep/ro.txt")):
+    attempt(name + " hard link", lambda: os.link(path, "alias-" + name.replace(" ", "-")))
 
 # nothing unsupervised to reach
 for flags, how in ((os.O_RDONLY, "read"), (os.O_RDWR, "write"), (os.O_RDWR | os.O_CREAT, "create")):
